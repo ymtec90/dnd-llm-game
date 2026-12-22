@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "dev": "bun scripts/start-dev.ts",
     "build": "bun run --cwd frontend build",
-    "start": "bun scripts/start-dev.ts",
-    "dev": "bun scripts/start-dev.ts"
+    "start": "bun scripts/start-dev.ts --single"
   }
 }

@@ -1,133 +1,117 @@
-# DnD LLM Game 🎲 (Versão Gold Master - v1.0.0)
+# DNDLLM26 — Mestre de RPG Local com Ollama
 
-O **dnd-llm-game** é um motor digital e interativo de RPG de Mesa (Dungeons & Dragons) guiado por inteligência artificial local (Ollama). O sistema atua como Mestre da Campanha (DM) utilizando um modelo de conversação para narrar aventuras, outro modelo utilitário rápido para resolver as regras, testes de perícia com dados reais em 3D, um gerenciador completo de salvamento de sessões, progressão de personagens (XP/Level Up), e RAG segmentado para Lore Packs temáticos.
-
----
-
-## 🌟 Principais Recursos (v1.0.0)
-
-1. **Mestre Local com IA**: Narração contextual em tempo real de forma fluida via Ollama.
-2. **Streaming SSE (Server-Sent Events)**: As respostas do Mestre são exibidas na tela caractere por caractere (efeito Typing) com latência imperceptível.
-3. **Mecânica Referee (Dados 3D)**: Testes de perícia interativos (D20, D6, etc.) integrados ao fluxo do jogo.
-4. **Sistema de Save & Load**: Persistência total dos estados da campanha e histórico com SQLModel no SQLite.
-5. **Inventário & Progressão**: Adquira itens, gerencie ouro e sofra dano ou cure-se. Mecânica de **Level Up** a cada 100 * Nível XP que aumenta o HP máximo e regenera a vida.
-6. **Motor de Lore Temático (RAG)**: Troque o cenário da campanha inteira através de Lore Packs (como *Grimdark Sci-Fi* ou *Brasil Colonial*). A busca vetorial no **LanceDB** segmenta estritamente os dados de cada universo.
+Aplicação Web 100% em Português do Brasil para mestrar aventuras de RPG de mesa com IA local via **Ollama**, execução nativa em `localhost` (sem contêineres) e interface moderna em 2 telas (**Hub de Aventuras** e **Mesa de Jogo**).
 
 ---
 
-## 🏗️ Arquitetura e Stack Técnica
+## Principais Recursos
 
-O projeto é dividido em uma estrutura moderna de microsserviços desacoplados:
+- **Execução local nativa em 1 comando:** modo desenvolvimento com proxy `/api` no Vite ou modo servidor único FastAPI servindo a interface compilada (`frontend/dist`).
+- **Hub de Aventuras com 5 cenários pré-definidos:** 3 mundos em destaque (**Medieval**, **Cyberpunk** e **Grimdark Fantasy**) e 2 mundos extras (**Grimdark Sci-Fi** e **Brasil Colonial**), com modo **Início Rápido** (1 clique) e **Assistente de Criação**.
+- **5 temas visuais adaptativos (`data-theme`):** paleta, contraste e atmosfera se ajustam automaticamente ao cenário pré-visualizado ou jogado.
+- **Gestão dinâmica do Ollama na Web UI:** status de conexão, troca de modelo de chat e embeddings, toggle opcional para modelo utilitário separado e download (pull SSE) com barra de progresso em tempo real — incluindo botão de 1 clique para baixar `nomic-embed-text`.
+- **Domínio unificado `Adventure`:** auto-save contínuo, **Checkpoints** (clonagem/ramificação de saves), renomear e excluir partidas.
+- **Mesa de Jogo completa:** streaming SSE em tempo real, destaque visual para falas `[Companheiro]: ...`, árbitro de dados **d20** (`sucesso`, `falha`, `rolado`), painel lateral em 3 abas (**Grupo & Inventário**, **Mundo & Lore**, **Linha do Tempo**), HP/XP/Level Up, moeda temática e uso de itens consumíveis.
+- **Companheiros de IA (0–3):** aliados gerados conforme os arquétipos, nomes e itens iniciais de cada cenário.
+- **Biblioteca de Heróis e Lore (PDF/TXT) com RAG:** indexação segmentada no **LanceDB** com **fallback textual local automático** quando `nomic-embed-text` não estiver instalado.
+
+---
+
+## Catálogo de 5 Cenários Pré-Definidos
+
+Todos os pacotes de lore ficam versionados no repositório em `backend/dndllm26/rag/lore_packs/`.
+
+| ID | Destaque | Título | Estilo | Moeda |
+| :--- | :---: | :--- | :--- | :--- |
+| `medieval` | Sim | **As Fronteiras de Valdris** | Fantasia Medieval Clássica | PO |
+| `cyberpunk` | Sim | **Neo-Veridian 2099** | Distopia Cyberpunk Neon | Créditos (₡) |
+| `grimdark_fantasy` | Sim | **Cinzas da Coroa Quebrada** | Grimdark Fantasy | Coroas de Ferro |
+| `grimdark_scifi` | Extra | **Aegis-9: Deriva no Vazio** | Grimdark Sci-Fi | Créditos de Bordo |
+| `historico_brasil` | Extra | **Vila Rica 1789** | Brasil Colonial | Réis |
+
+---
+
+## Arquitetura Local
 
 ```mermaid
-graph TD
-    Client[React Frontend / Bun / Vite] -->|Requisições HTTP & SSE| Server[FastAPI Backend]
-    Server -->|Persistência de Saves| SQLite[(SQLite / SQLModel)]
-    Server -->|Embeddings & Busca Vetorial| LanceDB[(LanceDB RAG Store)]
-    Server -->|Prompt Orquestração| Ollama[Ollama Local LLM]
+flowchart LR
+    Browser["Navegador (React 19 + 5 Temas)"] --> DevProxy["Vite Dev Server (:5173, proxy /api)"]
+    Browser --> Single["FastAPI Servidor Único (:8765)"]
+    DevProxy --> Single
+    Single --> DB["SQLite (SQLModel)"]
+    Single --> RAG["LanceDB Vetorial / Fallback Léxico"]
+    Single --> Ollama["Ollama Local (127.0.0.1:11434)"]
 ```
 
-*   **Frontend**: React (SPA), Vite, TypeScript, Bun (gerenciador de pacotes e runtime), Vanilla CSS.
-*   **Backend**: Python 3.11+, FastAPI (servidor assíncrono), SQLModel/SQLAlchemy (banco SQLite relacional).
-*   **Banco de Dados**: SQLite para dados transacionais e históricos; **LanceDB** como banco vetorial para RAG.
-*   **Inteligência Artificial**: **Ollama** executando os modelos locally:
-    *   `nomic-embed-text` (geração de vetores RAG).
-    *   `llama3.2` ou similar (modelo principal de narração chat).
-    *   `granite4:350m` ou similar (modelo utilitário rápido de regras).
+- **Backend:** Python 3.11+, FastAPI, SQLModel/SQLAlchemy (SQLite), LanceDB, `pypdf`, `ollama`, `uv`.
+- **Frontend:** React 19, Vite 8, TypeScript 6, Bun, `lucide-react`, CSS modular com variáveis de tema.
+- **IA Local:** Ollama nativo em `http://127.0.0.1:11434`.
 
 ---
 
-## 🚀 Como Executar
+## Pré-requisitos
 
-### Pré-requisitos (Ollama Host)
-
-Antes de iniciar os containers ou rodar localmente, você precisa do Ollama rodando na sua máquina host:
-1. Baixe e instale em [ollama.com](https://ollama.com).
-2. Baixe os modelos necessários no terminal:
+1. **Python 3.11+** (o `uv` é usado automaticamente para criar e sincronizar `.venv/`).
+2. **Bun** ([bun.sh](https://bun.sh)).
+3. **Ollama** ([ollama.com](https://ollama.com)) instalado e em execução na máquina local:
    ```bash
-   ollama pull llama3.2
-   ollama pull nomic-embed-text
+   ollama serve
+   ollama pull llama3.2:3b
    ```
+
+> **Sobre `nomic-embed-text` (opcional):** se você tiver `nomic-embed-text` baixado, o RAG usa busca vetorial no LanceDB. Sem ele, o sistema ativa **busca textual local automática** e exibe um aviso com botão de 1 clique na interface para baixar o modelo quando desejar.
 
 ---
 
-### Método 1: Containerização Completa (Docker Compose - Recomendado)
+## Como Executar (100% Local Nativo)
 
-Toda a infraestrutura do projeto (Frontend Nginx e Backend FastAPI) pode ser iniciada com um único comando. O backend se comunica com o Ollama no host local através do endereço `host.docker.internal`.
+Clone o repositório e acesse a pasta:
 
-1. Suba os containers:
-   ```bash
-   docker-compose up --build
-   ```
-2. Acesse a aplicação no navegador em:
-   [http://localhost](http://localhost)
-
-*Os saves de jogo e os vetores do LanceDB são persistidos no volume nomeado `backend_data`.*
-
----
-
-### Método 2: Execução Manual (Desenvolvimento Local)
-
-Se você preferir executar sem Docker, certifique-se de possuir o **Bun** e o **Python 3.11+** instalados.
-
-1. Clone o repositório e acesse a pasta do projeto:
-   ```bash
-   git clone https://github.com/ymtec90/dnd-llm-game.git
-   cd dnd-llm-game
-   ```
-2. Inicialize o ambiente local com o launcher automático:
-   ```bash
-   bun run dev
-   ```
-   *O script irá sincronizar as dependências do Python no ambiente virtual `.venv`, instalar as dependências do React com Bun, e iniciar ambos os servidores (FastAPI na porta 8765 e Vite na porta 5173).*
-
----
-
-## 🛠️ Guia de Contribuição (Contributing)
-
-Contribuições de código limpo são muito bem-vindas! Siga o roteiro abaixo para colaborar:
-
-### 1. Configurando o Ambiente
-Crie uma branch a partir da `main`:
 ```bash
-git checkout -b feature/sua-feature-incrivel
+git clone https://github.com/ymtec90/dnd-llm-game.git
+cd dnd-llm-game
 ```
 
-### 2. Padrão de Commits
-Adotamos a especificação de **Conventional Commits**:
-*   `feat:` Nova funcionalidade.
-*   `fix:` Correção de bug.
-*   `docs:` Alteração na documentação.
-*   `style:` Formatação ou CSS sem alteração lógica.
-*   `test:` Adição ou correção de testes.
+Opcionalmente copie `.env.example` para `.env` para customizar portas ou modelos padrão:
 
-Exemplo: `feat(referee): adiciona suporte a rolagem de dados múltiplos`
-
-### 3. Rodando os Testes Automatizados
-
-Garantir que a cobertura continue verde é obrigatório antes de abrir um PR.
-
-#### Backend (Pytest)
 ```bash
+cp .env.example .env
+```
+
+### Modo 1 — Desenvolvimento (`bun run dev`)
+
+Sincroniza `.venv` e `frontend/node_modules`, verifica o Ollama, sobe o FastAPI com reload em `http://127.0.0.1:8765` e inicia o Vite com proxy `/api` em `http://localhost:5173`:
+
+```bash
+bun run dev
+```
+
+### Modo 2 — Servidor Único (`bun run build && bun run start`)
+
+Compila a interface React em `frontend/dist` e inicia um único processo FastAPI servindo a aplicação e a API em `http://127.0.0.1:8765`:
+
+```bash
+bun run build && bun run start
+```
+
+> **Migração de banco legado:** se você já possuía um arquivo `data/dndllm26.db` de uma versão anterior do repositório, apague-o antes de iniciar para que o novo schema unificado `Adventure` seja criado do zero.
+
+---
+
+## Testes e Verificação
+
+```bash
+# Backend (Pytest e Ruff)
 .venv/bin/pytest backend/tests/
-```
+.venv/bin/ruff check backend/
 
-#### Frontend (Vitest)
-```bash
-cd frontend
-bun x vitest run
+# Frontend (Build TypeScript/Vite e Vitest)
+bun run --cwd frontend build
+cd frontend && bun x vitest run
 ```
-
-### 4. Submetendo Pull Requests
-1. Realize o push da sua branch:
-   ```bash
-   git push origin feature/sua-feature-incrivel
-   ```
-2. Abra um Pull Request detalhando as alterações visuais e de regras de negócio.
-3. Aguarde a aprovação do time de Core Developers e o build do CI passar.
 
 ---
 
-## 📄 Licença
+## Licença
 
-Este projeto é disponibilizado sob a Licença MIT. Sinta-se livre para customizar as regras e mestrar suas próprias campanhas!
+Este projeto é distribuído sob a Licença MIT. Veja o arquivo [LICENSE](LICENSE) para mais detalhes.
