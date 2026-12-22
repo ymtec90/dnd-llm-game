@@ -1,339 +1,275 @@
+from copy import deepcopy
 import json
+import random
 import re
 from typing import Any
+import uuid
 
 from sqlmodel import Session, select
 
 from dndllm26.db.models import (
-    Campaign,
-    CampaignLore,
-    Character,
+    Adventure,
+    AdventureCharacter,
+    AdventureEvent,
+    AdventureLore,
+    AdventureMessage,
     DiceRoll,
-    GameEvent,
     Hero,
     LoreDocument,
     PendingRoll,
-    Turn,
-    WorldState,
     now_utc,
-    GameSession,
-    CharacterStatus,
-    CampaignMessage,
 )
 from dndllm26.game.dice import normalize_formula, outcome_for, roll_formula
 from dndllm26.llm.ollama_client import ollama_service
+from dndllm26.rag.lore_manager import SCENARIOS, ensure_lore_pack_indexed
 from dndllm26.rag.store import rag_store
 
-MAX_DM_CHARS = 1000
-MAX_DM_WORDS = 200
+MAX_DM_CHARS = 1800
+MAX_DM_WORDS = 300
+VALID_ITEM_TYPES = {"consumable", "weapon", "armor", "utility"}
+
+CHOICES_HEADER_RE = re.compile(
+    r"(?:^|\n)\s*\*{0,2}(?:escolhas|op[cç][oõ]es|o que voc[eê] faz|o que faz|pr[oó]ximas a[cç][oõ]es|choices|what do you do)\*{0,2}\s*[\?:]?\s*\n(?P<body>.*)$",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+
+DEFAULT_OPENING_CHOICES = [
+    "Procurar pistas ou boatos nas proximidades.",
+    "Encontrar um local seguro para planejar o próximo passo.",
+    "Observar discretamente as ameaças ao redor.",
+]
 
 
-def create_campaign(session: Session, title: str, setting: str, tone: str) -> Campaign:
-    campaign = Campaign(title=title, setting=setting, tone=tone)
-    session.add(campaign)
-    session.commit()
-    session.refresh(campaign)
-    intro = Turn(
-        campaign_id=campaign.id,
-        speaker="System",
-        content=f"Campanha criada. Cenário: {setting} Tom: {tone}",
-    )
-    session.add(intro)
-    state = WorldState(
-        campaign_id=campaign.id,
-        current_location="Abertura da campanha",
-        active_objective="Estabelecer a primeira cena.",
-        scene_summary=f"{setting} Tom: {tone}",
-        choices_json=json.dumps(
-            [
-                "Procurar trabalho ou boatos.",
-                "Encontrar um lugar seguro para descansar.",
-                "Estudar os problemas locais.",
-            ]
-        ),
-    )
-    session.add(state)
-    add_event(
-        session,
-        campaign.id,
-        "campaign_created",
-        {"title": title, "setting": setting, "tone": tone},
-        commit=False,
-    )
-    session.commit()
-    return campaign
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
-def set_campaign_lore(session: Session, campaign_id: int, lore_document_ids: list[int]) -> None:
-    existing = session.exec(
-        select(CampaignLore).where(CampaignLore.campaign_id == campaign_id)
-    ).all()
-    for row in existing:
-        session.delete(row)
-    seen: set[int] = set()
-    for document_id in lore_document_ids:
-        if document_id in seen or not session.get(LoreDocument, document_id):
-            continue
-        seen.add(document_id)
-        session.add(CampaignLore(campaign_id=campaign_id, lore_document_id=document_id))
-    session.commit()
+def _infer_item_type(name: str) -> str:
+    lower = name.lower()
+    if any(
+        token in lower
+        for token in (
+            "poção",
+            "pocao",
+            "tônico",
+            "tonico",
+            "kit",
+            "estimulante",
+            "infusão",
+            "infusao",
+            "medigel",
+            "cura",
+            "elixir",
+            "ração",
+            "racao",
+            "rações",
+            "racoes",
+        )
+    ):
+        return "consumable"
+    if any(
+        token in lower
+        for token in (
+            "espada",
+            "adaga",
+            "arco",
+            "pistola",
+            "besta",
+            "cortador",
+            "machado",
+            "lança",
+            "lanca",
+            "cajado",
+            "sabre",
+            "rifle",
+        )
+    ):
+        return "weapon"
+    if any(token in lower for token in ("armadura", "escudo", "colete", "elmo", "couraça", "couraca")):
+        return "armor"
+    return "utility"
 
 
-def get_campaign_lore_ids(session: Session, campaign_id: int) -> list[int]:
-    rows = session.exec(
-        select(CampaignLore).where(CampaignLore.campaign_id == campaign_id)
-    ).all()
-    return [row.lore_document_id for row in rows]
+def _default_effect_for_type(item_type: str) -> str:
+    if item_type == "consumable":
+        return "Item consumível"
+    if item_type == "weapon":
+        return "Arma equipada"
+    if item_type == "armor":
+        return "Proteção equipada"
+    return "Item de utilidade"
+
+
+def normalize_inventory(raw: Any) -> list[dict[str, str]]:
+    if raw is None:
+        return []
+
+    parsed: Any = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            parsed = [part.strip() for part in stripped.split(",") if part.strip()]
+
+    if not isinstance(parsed, list):
+        return []
+
+    normalized: list[dict[str, str]] = []
+    used_ids: set[str] = set()
+
+    for entry in parsed:
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or entry.get("nome") or "").strip()
+            if not name:
+                continue
+            raw_type = str(entry.get("type") or entry.get("tipo") or "").strip().lower()
+            item_type = raw_type if raw_type in VALID_ITEM_TYPES else _infer_item_type(name)
+            effect = str(
+                entry.get("effect") or entry.get("efeito") or _default_effect_for_type(item_type)
+            ).strip()
+            raw_id = str(entry.get("id") or "").strip()
+        else:
+            name = str(entry or "").strip()
+            if not name:
+                continue
+            item_type = _infer_item_type(name)
+            effect = _default_effect_for_type(item_type)
+            raw_id = ""
+
+        item_id = raw_id if (raw_id and raw_id not in used_ids) else uuid.uuid4().hex[:8]
+        while item_id in used_ids:
+            item_id = uuid.uuid4().hex[:8]
+        used_ids.add(item_id)
+
+        normalized.append(
+            {
+                "id": item_id,
+                "name": name,
+                "type": item_type,
+                "effect": effect,
+            }
+        )
+    return normalized
+
+
+def serialize_hero(hero: Hero) -> dict[str, Any]:
+    inventory = normalize_inventory(hero.inventory_json)
+    return {
+        "id": hero.id,
+        "name": hero.name,
+        "ancestry": hero.ancestry,
+        "character_class": hero.character_class,
+        "backstory": hero.backstory,
+        "inventory_json": json.dumps(inventory, ensure_ascii=False),
+        "inventory": inventory,
+        "is_human": hero.is_human,
+        "preferred_scenario_id": hero.preferred_scenario_id,
+        "created_at": hero.created_at,
+        "updated_at": hero.updated_at,
+    }
+
+
+def serialize_character(char: AdventureCharacter) -> dict[str, Any]:
+    inventory = normalize_inventory(char.inventory_json)
+    return {
+        "id": char.id,
+        "adventure_id": char.adventure_id,
+        "hero_id": char.hero_id,
+        "name": char.name,
+        "ancestry": char.ancestry,
+        "character_class": char.character_class,
+        "backstory": char.backstory,
+        "inventory_json": json.dumps(inventory, ensure_ascii=False),
+        "inventory": inventory,
+        "is_human": char.is_human,
+        "hp": char.hp,
+        "max_hp": char.max_hp,
+        "level": char.level,
+        "xp": char.xp,
+        "currency": char.currency,
+    }
+
+
+def serialize_adventure(session: Session, adventure: Adventure) -> dict[str, Any]:
+    scenario = SCENARIOS.get(adventure.scenario_id)
+    messages = get_messages(session, adventure.id) if adventure.id is not None else []
+    characters = get_characters(session, adventure.id) if adventure.id is not None else []
+    turn_count = sum(1 for msg in messages if msg.speaker != "System")
+    return {
+        "id": adventure.id,
+        "title": adventure.title,
+        "scenario_id": adventure.scenario_id,
+        "scenario_name": scenario["name"] if scenario else adventure.title,
+        "theme": scenario["theme"] if scenario else "medieval",
+        "setting": adventure.setting,
+        "tone": adventure.tone,
+        "currency_label": adventure.currency_label,
+        "current_location": adventure.current_location,
+        "active_objective": adventure.active_objective,
+        "scene_summary": adventure.scene_summary,
+        "choices_json": adventure.choices_json,
+        "choices": choices_from_state(adventure),
+        "parent_adventure_id": adventure.parent_adventure_id,
+        "turn_count": turn_count,
+        "character_count": len(characters),
+        "created_at": adventure.created_at,
+        "updated_at": adventure.updated_at,
+    }
+
+
+def pending_roll_payload(pending: PendingRoll) -> dict[str, Any]:
+    return {
+        "id": pending.id,
+        "adventure_id": pending.adventure_id,
+        "action_text": pending.action_text,
+        "formula": pending.formula,
+        "ability": pending.ability,
+        "skill": pending.skill,
+        "dc": pending.dc,
+        "reason": pending.reason,
+        "narration": pending.narration,
+        "status": pending.status,
+    }
 
 
 def seed_default_heroes(session: Session) -> None:
     if session.exec(select(Hero)).first():
         return
-    hero = Hero(
-        name="Mira Voss",
-        ancestry="Human",
-        character_class="Rogue",
-        backstory="A careful scout who knows the city roofs and owes a debt to a vanished archivist.",
-        inventory_json=json.dumps(["shortbow", "lockpicks", "hooded lantern"]),
-        is_human=True,
-    )
-    session.add(hero)
-    session.commit()
-
-
-def clone_hero_to_campaign(session: Session, campaign_id: int, hero: Hero) -> Character:
-    try:
-        inventory = json.loads(hero.inventory_json)
-    except json.JSONDecodeError:
-        inventory = []
-    return add_character(
-        session,
-        campaign_id,
-        hero.name,
-        hero.ancestry,
-        hero.character_class,
-        hero.backstory,
-        inventory if isinstance(inventory, list) else [],
-        hero.is_human,
-    )
-
-
-async def generate_ai_companions(session: Session, campaign_id: int, count: int, classes: list[str]) -> list[Character]:
-    companions = []
-    import random
-    ancestries_pool = ["Anão", "Elfo", "Humano", "Halfling", "Meio-Elfo", "Meio-Orc"]
-    names_pool = ["Tharivol", "Keth", "Valerie", "Grom", "Bryn", "Lia", "Kaelen", "Dorn", "Sariel", "Tordek"]
-    backstory_pool = [
-        "Um guerreiro experiente que busca glória e ouro nas masmorras.",
-        "Um andarilho misterioso com um passado sombrio e segredos guardados.",
-        "Um erudito devoto à busca de relíquias arcanas perdidas.",
-        "Um sobrevivente cínico que faz qualquer coisa por algumas moedas.",
-    ]
-    
-    for i in range(count):
-        char_class = classes[i] if i < len(classes) else random.choice(["Guerreiro", "Mago", "Clérigo", "Ladino"])
-        
-        system = "Você é um gerador de personagens de D&D 5e em português. Retorne apenas JSON."
-        user = f"Gere um companheiro de aventura de classe {char_class}. Retorne JSON com: name (nome curto de fantasia), ancestry (raça), backstory (antecedentes e motivação de 1 frase em português)."
-        fallback = {
-            "name": f"{random.choice(names_pool)}",
-            "ancestry": random.choice(ancestries_pool),
-            "backstory": random.choice(backstory_pool)
-        }
-        
-        try:
-            generated = await ollama_service.chat_json(system, user, fallback)
-        except Exception:
-            generated = fallback
-            
-        name = str(generated.get("name") or fallback["name"])
-        ancestry = str(generated.get("ancestry") or fallback["ancestry"])
-        backstory = str(generated.get("backstory") or fallback["backstory"])
-        
-        char = add_character(
-            session=session,
-            campaign_id=campaign_id,
-            name=name,
-            ancestry=ancestry,
-            character_class=char_class,
-            backstory=backstory,
-            inventory=["Rações", "Tocha", "Cantil"],
-            is_human=False,
+    for scenario_id in ("medieval", "cyberpunk", "grimdark_fantasy"):
+        scenario = SCENARIOS[scenario_id]
+        template = scenario["quick_start_hero"]
+        inventory = normalize_inventory(template["inventory"])
+        hero = Hero(
+            name=template["name"],
+            ancestry=template["ancestry"],
+            character_class=template["character_class"],
+            backstory=template["backstory"],
+            inventory_json=json.dumps(inventory, ensure_ascii=False),
+            is_human=True,
+            preferred_scenario_id=scenario_id,
         )
-        companions.append(char)
-    return companions
-
-
-def trim_dm_text(text: str) -> str:
-    clean = "\n".join(line.strip() for line in text.replace("\r\n", "\n").splitlines())
-    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
-    clean = strip_dm_meta_output(clean)
-    words = clean.split()
-    if len(words) > MAX_DM_WORDS:
-        clean = " ".join(words[:MAX_DM_WORDS]).rstrip()
-    if len(clean) > MAX_DM_CHARS:
-        clean = clean[:MAX_DM_CHARS].rsplit(" ", 1)[0].rstrip()
-    return clean
-
-
-def strip_dm_meta_output(text: str) -> str:
-    clean = text.strip()
-    quoted = re.search(
-        r"""(?:here(?:'s| is)|this is|a possible|possible first|first dm message).*?["“](?P<body>.+?)["”]""",
-        clean,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if quoted and len(quoted.group("body").split()) > 20:
-        clean = quoted.group("body").strip()
-    clean = re.sub(
-        r"^\s*(?:here(?:'s| is)|this is|a possible|possible)\b[^:\n]*:\s*",
-        "",
-        clean,
-        flags=re.IGNORECASE,
-    )
-    clean = re.split(
-        r"\n?\s*this message establishes\b|\n?\s*the message establishes\b",
-        clean,
-        maxsplit=1,
-        flags=re.IGNORECASE,
-    )[0]
-    clean = re.split(
-        r"\n?\s*(?:it establishes|this establishes) the following\b",
-        clean,
-        maxsplit=1,
-        flags=re.IGNORECASE,
-    )[0]
-    return clean.strip()
-
-
-async def generate_campaign_intro(session: Session, campaign_id: int) -> str:
-    campaign = session.get(Campaign, campaign_id)
-    characters = get_characters(session, campaign_id)
-    
-    # Separate player characters from NPC/AI characters
-    human_characters = [c for c in characters if c.is_human]
-    ai_characters = [c for c in characters if not c.is_human]
-    
-    party = []
-    if human_characters:
-        party.append("Jogador Humano:")
-        for char in human_characters:
-            party.append(f"- {char.name}, {char.ancestry} {char.character_class}: {char.backstory}")
-    if ai_characters:
-        party.append("Companheiros de Grupo controlados por você (IA):")
-        for char in ai_characters:
-            party.append(f"- {char.name}, {char.ancestry} {char.character_class}: {char.backstory}")
-    party_text = "\n".join(party)
-
-    lore = await rag_store.search(
-        f"{campaign.title if campaign else campaign_id}\n{campaign.setting if campaign else ''}",
-        limit=4,
-        document_ids=get_campaign_lore_ids(session, campaign_id),
-    )
-    lore_text = "\n".join(
-        f"[{item['filename']}#{item['chunk_index']}] {item['text']}" for item in lore
-    )
-    system = (
-        "Você é o Mestre (DM) de um jogo de D&D. Crie a cena de abertura com base no briefing. "
-        "Escreva sua narração e diálogos exclusivamente em português do Brasil. "
-        "Você deve gerar apenas a mensagem do Mestre em primeira pessoa que o jogador verá. "
-        "Nunca diga 'aqui está', 'possível', 'esta mensagem estabelece' ou explique sua escrita. "
-        "Seja concreto, jogável e conciso. Não use cabeçalhos markdown. Não invente resultados de dados. "
-        "Se houver companheiros de grupo da IA listados, você controla as ações e falas deles também. "
-        "Separe claramente a narração do Mestre das ações/falas desses companheiros, identificando-os explicitamente (ex: [Nome do Companheiro]: 'Fala...'). "
-        "Termine com exatamente uma seção Escolhas: contendo de 2 a 4 opções numeradas de ações para o jogador."
-    )
-    user = f"""
-Título da campanha: {campaign.title if campaign else campaign_id}
-Cenário: {campaign.setting if campaign else ""}
-Tom: {campaign.tone if campaign else ""}
-
-Grupo:
-{party_text or "Nenhum herói selecionado."}
-
-Histórico (Lore) relevante:
-{lore_text or "Nenhum histórico disponível."}
-
-Escreva a primeira mensagem do Mestre para a campanha. Ela deve estabelecer onde os heróis estão, qual tensão imediata está visível e o que eles podem fazer a seguir.
-Não descreva a mensagem, não a analise nem a envolva em aspas. Comece diretamente com a cena.
-Limites estritos: menos de {MAX_DM_CHARS} caracteres e menos de {MAX_DM_WORDS} palavras no total.
-Escreva tudo exclusivamente em português do Brasil.
-""".strip()
-    intro = await ollama_service.chat_text(
-        system,
-        user,
-        model=ollama_service.chat_model,
-        temperature=0.8,
-        num_predict=260,
-    )
-    return trim_dm_text(intro)
-
-
-def list_campaigns(session: Session) -> list[Campaign]:
-    return list(session.exec(select(Campaign).order_by(Campaign.updated_at.desc())).all())
-
-
-def add_character(
-    session: Session,
-    campaign_id: int,
-    name: str,
-    ancestry: str,
-    character_class: str,
-    backstory: str,
-    inventory: list[str],
-    is_human: bool,
-) -> Character:
-    character = Character(
-        campaign_id=campaign_id,
-        name=name,
-        ancestry=ancestry,
-        character_class=character_class,
-        backstory=backstory,
-        inventory_json=json.dumps(inventory),
-        is_human=is_human,
-    )
-    session.add(character)
-    add_event(
-        session,
-        campaign_id,
-        "character_added",
-        {
-            "name": name,
-            "ancestry": ancestry,
-            "class": character_class,
-            "is_human": is_human,
-        },
-        commit=False,
-    )
+        session.add(hero)
     session.commit()
-    session.refresh(character)
-    return character
-
-
-def add_turn(session: Session, campaign_id: int, speaker: str, content: str) -> Turn:
-    turn = Turn(campaign_id=campaign_id, speaker=speaker, content=content)
-    session.add(turn)
-    campaign = session.get(Campaign, campaign_id)
-    if campaign:
-        campaign.updated_at = now_utc()
-        session.add(campaign)
-    session.commit()
-    session.refresh(turn)
-    return turn
 
 
 def add_event(
     session: Session,
-    campaign_id: int,
+    adventure_id: int,
     event_type: str,
     payload: dict[str, Any],
     *,
     commit: bool = True,
-) -> GameEvent:
-    event = GameEvent(
-        campaign_id=campaign_id,
+) -> AdventureEvent:
+    event = AdventureEvent(
+        adventure_id=adventure_id,
         event_type=event_type,
-        payload_json=json.dumps(payload),
+        payload_json=json.dumps(payload, ensure_ascii=False),
     )
     session.add(event)
     if commit:
@@ -342,49 +278,727 @@ def add_event(
     return event
 
 
-def get_turns(session: Session, campaign_id: int) -> list[Turn]:
+def add_message(
+    session: Session,
+    adventure_id: int,
+    speaker: str,
+    content: str,
+    *,
+    commit: bool = True,
+) -> AdventureMessage:
+    message = AdventureMessage(adventure_id=adventure_id, speaker=speaker, content=content)
+    session.add(message)
+    adventure = session.get(Adventure, adventure_id)
+    if adventure:
+        adventure.updated_at = now_utc()
+        session.add(adventure)
+    if commit:
+        session.commit()
+        session.refresh(message)
+    return message
+
+
+def add_character(
+    session: Session,
+    adventure_id: int,
+    *,
+    name: str,
+    ancestry: str,
+    character_class: str,
+    backstory: str,
+    inventory: Any,
+    is_human: bool,
+    hero_id: int | None = None,
+    hp: int = 10,
+    max_hp: int = 10,
+    level: int = 1,
+    xp: int = 0,
+    currency: int = 15,
+    commit: bool = True,
+) -> AdventureCharacter:
+    normalized_inv = normalize_inventory(inventory)
+    character = AdventureCharacter(
+        adventure_id=adventure_id,
+        hero_id=hero_id,
+        name=name.strip(),
+        ancestry=ancestry.strip(),
+        character_class=character_class.strip(),
+        backstory=backstory.strip(),
+        inventory_json=json.dumps(normalized_inv, ensure_ascii=False),
+        is_human=is_human,
+        hp=hp,
+        max_hp=max_hp,
+        level=level,
+        xp=xp,
+        currency=currency,
+    )
+    session.add(character)
+    add_event(
+        session,
+        adventure_id,
+        "character_added",
+        {
+            "name": character.name,
+            "ancestry": character.ancestry,
+            "character_class": character.character_class,
+            "is_human": is_human,
+        },
+        commit=False,
+    )
+    if commit:
+        session.commit()
+        session.refresh(character)
+    return character
+
+
+def clone_hero_to_adventure(
+    session: Session,
+    adventure_id: int,
+    hero: Hero,
+) -> AdventureCharacter:
+    return add_character(
+        session,
+        adventure_id,
+        hero_id=hero.id,
+        name=hero.name,
+        ancestry=hero.ancestry,
+        character_class=hero.character_class,
+        backstory=hero.backstory,
+        inventory=hero.inventory_json,
+        is_human=hero.is_human,
+        hp=10,
+        max_hp=10,
+        level=1,
+        xp=0,
+        currency=15,
+    )
+
+
+def set_adventure_lore(
+    session: Session,
+    adventure_id: int,
+    lore_document_ids: list[int],
+) -> None:
+    existing = session.exec(
+        select(AdventureLore).where(AdventureLore.adventure_id == adventure_id)
+    ).all()
+    for row in existing:
+        session.delete(row)
+    seen: set[int] = set()
+    for document_id in lore_document_ids:
+        if document_id in seen or not session.get(LoreDocument, document_id):
+            continue
+        seen.add(document_id)
+        session.add(AdventureLore(adventure_id=adventure_id, lore_document_id=document_id))
+    session.commit()
+
+
+def get_adventure_lore_ids(session: Session, adventure_id: int) -> list[int]:
+    rows = session.exec(
+        select(AdventureLore).where(AdventureLore.adventure_id == adventure_id)
+    ).all()
+    return [row.lore_document_id for row in rows]
+
+
+def get_adventure_lore_documents(session: Session, adventure_id: int) -> list[LoreDocument]:
+    lore_ids = get_adventure_lore_ids(session, adventure_id)
+    if not lore_ids:
+        return []
     return list(
         session.exec(
-            select(Turn).where(Turn.campaign_id == campaign_id).order_by(Turn.created_at)
+            select(LoreDocument)
+            .where(LoreDocument.id.in_(lore_ids))
+            .order_by(LoreDocument.filename)
         ).all()
     )
 
 
-def get_characters(session: Session, campaign_id: int) -> list[Character]:
-    return list(session.exec(select(Character).where(Character.campaign_id == campaign_id)).all())
-
-
-def available_lore_documents(session: Session, campaign_id: int | None = None) -> str:
-    statement = select(LoreDocument).where(LoreDocument.status == "ready")
-    if campaign_id is not None:
-        lore_ids = get_campaign_lore_ids(session, campaign_id)
-        if not lore_ids:
-            return ""
-        statement = statement.where(LoreDocument.id.in_(lore_ids))
-    docs = session.exec(statement.order_by(LoreDocument.filename)).all()
-    names = [doc.filename for doc in docs if doc.chunks > 0]
+def available_lore_documents(session: Session, adventure_id: int) -> str:
+    docs = get_adventure_lore_documents(session, adventure_id)
+    names = [
+        doc.filename
+        for doc in docs
+        if doc.status in {"ready", "lexical_only"} and doc.chunks > 0
+    ]
     return ", ".join(names[:6])
 
 
-def get_world_state(session: Session, campaign_id: int) -> WorldState:
-    state = session.exec(
-        select(WorldState).where(WorldState.campaign_id == campaign_id)
+def get_messages(session: Session, adventure_id: int) -> list[AdventureMessage]:
+    return list(
+        session.exec(
+            select(AdventureMessage)
+            .where(AdventureMessage.adventure_id == adventure_id)
+            .order_by(AdventureMessage.created_at, AdventureMessage.id)
+        ).all()
+    )
+
+
+def get_characters(session: Session, adventure_id: int) -> list[AdventureCharacter]:
+    return list(
+        session.exec(
+            select(AdventureCharacter)
+            .where(AdventureCharacter.adventure_id == adventure_id)
+            .order_by(AdventureCharacter.id)
+        ).all()
+    )
+
+
+def list_adventures(session: Session) -> list[dict[str, Any]]:
+    adventures = session.exec(select(Adventure).order_by(Adventure.updated_at.desc())).all()
+    return [serialize_adventure(session, adv) for adv in adventures]
+
+
+def get_pending_roll(session: Session, adventure_id: int) -> PendingRoll | None:
+    return session.exec(
+        select(PendingRoll)
+        .where(PendingRoll.adventure_id == adventure_id)
+        .where(PendingRoll.status == "pending")
+        .order_by(PendingRoll.created_at.desc())
     ).first()
-    if state:
-        return state
-    state = WorldState(campaign_id=campaign_id)
-    session.add(state)
+
+
+def get_adventure_detail(session: Session, adventure_id: int) -> dict[str, Any] | None:
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        return None
+    pending = get_pending_roll(session, adventure_id)
+    lore_docs = get_adventure_lore_documents(session, adventure_id)
+    messages = get_messages(session, adventure_id)
+    return {
+        "adventure": serialize_adventure(session, adventure),
+        "characters": [serialize_character(c) for c in get_characters(session, adventure_id)],
+        "messages": [msg.model_dump() for msg in messages],
+        "choices": choices_from_state(adventure),
+        "pending_roll": pending_roll_payload(pending) if pending else None,
+        "lore_documents": [doc.model_dump() for doc in lore_docs],
+    }
+
+
+async def generate_ai_companions(
+    session: Session,
+    adventure_id: int,
+    scenario_id: str,
+    count: int,
+    archetypes: list[str] | None = None,
+) -> list[AdventureCharacter]:
+    scenario = SCENARIOS.get(scenario_id) or SCENARIOS["medieval"]
+    clamped_count = max(0, min(3, count))
+    requested = archetypes or []
+    archetype_pool = list(scenario["archetypes"])
+    names_pool = list(scenario["names_pool"])
+    ancestries_pool = list(scenario["ancestries_pool"])
+    used_names: set[str] = set()
+    companions: list[AdventureCharacter] = []
+
+    for i in range(clamped_count):
+        chosen_archetype = (
+            requested[i].strip()
+            if i < len(requested) and requested[i].strip()
+            else random.choice(archetype_pool)
+        )
+        available_names = [n for n in names_pool if n not in used_names] or names_pool
+        fallback_name = random.choice(available_names)
+        fallback = {
+            "name": fallback_name,
+            "ancestry": random.choice(ancestries_pool),
+            "backstory": (
+                f"Aliado de confiança com passado ligado a {scenario['name']}, "
+                f"atuando como {chosen_archetype}."
+            ),
+        }
+        system = (
+            "Você é um gerador de companheiros para um RPG de mesa narrativo em português do Brasil. "
+            "Mantenha coerência absoluta com o cenário informado. Retorne apenas JSON."
+        )
+        user = (
+            f"Cenário: {scenario['name']} ({scenario['subtitle']}).\n"
+            f"Descrição: {scenario['description']}\n"
+            f"Gere um companheiro do arquétipo '{chosen_archetype}'. "
+            "Retorne JSON com: name (nome curto adequado ao cenário), "
+            "ancestry (origem ou raça coerente com o cenário), "
+            "backstory (motivação curta de 1 frase em português do Brasil)."
+        )
+        try:
+            generated = await ollama_service.chat_json(system, user, fallback)
+        except Exception:
+            generated = fallback
+
+        name = str(generated.get("name") or fallback["name"]).strip()
+        ancestry = str(generated.get("ancestry") or fallback["ancestry"]).strip()
+        backstory = str(generated.get("backstory") or fallback["backstory"]).strip()
+        used_names.add(name)
+
+        starter_items = deepcopy(scenario["starter_items"])
+        char = add_character(
+            session,
+            adventure_id,
+            name=name,
+            ancestry=ancestry,
+            character_class=chosen_archetype,
+            backstory=backstory,
+            inventory=starter_items,
+            is_human=False,
+            hp=10,
+            max_hp=10,
+            level=1,
+            xp=0,
+            currency=10,
+        )
+        companions.append(char)
+
+    return companions
+
+
+def _trim_at_sentence_boundary(text: str, max_chars: int, max_words: int) -> str:
+    clean = text.strip()
+    if not clean or max_chars <= 0 or max_words <= 0:
+        return ""
+    if len(clean) <= max_chars and len(clean.split()) <= max_words:
+        return clean
+
+    words = clean.split()
+    candidate = " ".join(words[:max_words]) if len(words) > max_words else clean
+    if len(candidate) > max_chars:
+        candidate = candidate[:max_chars]
+        last_space = candidate.rfind(" ")
+        if last_space > int(max_chars * 0.5):
+            candidate = candidate[:last_space]
+
+    min_cut = int(len(candidate) * 0.45)
+    last_para = candidate.rfind("\n\n")
+    if last_para >= min_cut:
+        return candidate[:last_para].rstrip()
+
+    sentence_ends = [m.end() for m in re.finditer(r"[.!?…]+(?:[\"”'’\)\]]*)(?=\s|$)", candidate)]
+    valid_ends = [pos for pos in sentence_ends if pos >= min_cut]
+    if valid_ends:
+        return candidate[: valid_ends[-1]].rstrip()
+
+    return candidate.rstrip()
+
+
+def _format_preserved_choices(header: str, body: str) -> str:
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    kept_lines: list[str] = []
+    for line in lines:
+        if len(kept_lines) >= 4:
+            break
+        kept_lines.append(line)
+    if not kept_lines:
+        return ""
+    clean_header = header.strip().rstrip(":?").strip()
+    if not clean_header:
+        clean_header = "Escolhas"
+    return f"{clean_header}:\n" + "\n".join(kept_lines)
+
+
+def strip_dm_meta_output(text: str) -> str:
+    clean = text.strip()
+    quoted = re.search(
+        r"""(?:here(?:'s| is)|this is|a possible|possible first|first dm message|aqui est[aá]|poss[ií]vel primeira mensagem).*?["“](?P<body>.+?)["”]""",
+        clean,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if quoted and len(quoted.group("body").split()) > 20:
+        clean = quoted.group("body").strip()
+    clean = re.sub(
+        r"^\s*(?:here(?:'s| is)|this is|a possible|possible|aqui est[aá]|esta [eé]|poss[ií]vel)\b[^:\n]*:\s*",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    clean = re.split(
+        r"\n?\s*this message establishes\b|\n?\s*the message establishes\b|"
+        r"\n?\s*esta mensagem estabelece\b|\n?\s*a cena estabelece\b|"
+        r"\n?\s*esse trecho estabelece\b",
+        clean,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    clean = re.split(
+        r"\n?\s*(?:it establishes|this establishes) the following\b|"
+        r"\n?\s*(?:ela estabelece|isso estabelece) o seguinte\b",
+        clean,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    return clean.strip()
+
+
+def trim_dm_text(text: str) -> str:
+    clean = "\n".join(line.strip() for line in text.replace("\r\n", "\n").splitlines())
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    clean = strip_dm_meta_output(clean)
+    if len(clean) <= MAX_DM_CHARS and len(clean.split()) <= MAX_DM_WORDS:
+        return clean
+
+    match = CHOICES_HEADER_RE.search(clean)
+    if match:
+        body = clean[: match.start()].rstrip()
+        header = clean[match.start() : match.start("body")]
+        choices_section = _format_preserved_choices(header, match.group("body"))
+        if choices_section:
+            remaining_chars = max(120, MAX_DM_CHARS - len(choices_section) - 2)
+            remaining_words = max(30, MAX_DM_WORDS - len(choices_section.split()))
+            trimmed_body = _trim_at_sentence_boundary(body, remaining_chars, remaining_words)
+            if trimmed_body:
+                return f"{trimmed_body}\n\n{choices_section}"
+            return choices_section
+
+    return _trim_at_sentence_boundary(clean, MAX_DM_CHARS, MAX_DM_WORDS)
+
+
+def get_dm_system_prompt(session: Session, adventure_id: int) -> str | None:
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        return None
+    scenario = SCENARIOS.get(adventure.scenario_id)
+    if scenario and scenario.get("tone_prompt"):
+        return (
+            f"{scenario['tone_prompt']} "
+            f"A moeda desta aventura é '{adventure.currency_label}'."
+        )
+    return (
+        f"Cenário ativo: {adventure.setting}. "
+        f"Tom desejado: {adventure.tone}. "
+        f"A moeda desta aventura é '{adventure.currency_label}'. "
+        "Mantenha vocabulário, tecnologia e atmosfera estritamente coerentes com este cenário."
+    )
+
+
+def _format_party_text(characters: list[AdventureCharacter]) -> str:
+    human_characters = [c for c in characters if c.is_human]
+    ai_characters = [c for c in characters if not c.is_human]
+    party: list[str] = []
+    if human_characters:
+        party.append("Jogador Humano:")
+        for char in human_characters:
+            party.append(
+                f"- {char.name}, {char.ancestry} {char.character_class} "
+                f"(HP {char.hp}/{char.max_hp}, Nível {char.level}): {char.backstory}"
+            )
+    if ai_characters:
+        party.append("Companheiros de Grupo controlados por você (IA):")
+        for char in ai_characters:
+            party.append(
+                f"- {char.name}, {char.ancestry} {char.character_class} "
+                f"(HP {char.hp}/{char.max_hp}, Nível {char.level}): {char.backstory}"
+            )
+    return "\n".join(party)
+
+
+async def generate_adventure_intro(session: Session, adventure_id: int) -> tuple[str, str]:
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        return "", "lexical_fallback"
+    characters = get_characters(session, adventure_id)
+    party_text = _format_party_text(characters)
+    doc_ids = get_adventure_lore_ids(session, adventure_id)
+    lore, rag_mode = await rag_store.search_with_mode(
+        f"{adventure.title}\n{adventure.setting}",
+        limit=4,
+        scenario_id=adventure.scenario_id,
+        document_ids=doc_ids or None,
+    )
+    lore_text = "\n".join(
+        f"[{item['filename']}#{item['chunk_index']}] {item['text']}" for item in lore
+    )
+    scenario_prompt = get_dm_system_prompt(session, adventure_id) or ""
+    system = (
+        f"{scenario_prompt}\n\n"
+        "Você é o Mestre de um RPG de mesa narrativo. Crie a cena de abertura com base no briefing. "
+        "Escreva sua narração e diálogos exclusivamente em português do Brasil. "
+        "Gere apenas a mensagem do Mestre que o jogador verá, sem metatexto, cabeçalhos markdown "
+        "nem resultados de dados. Se houver companheiros de IA, separe falas usando "
+        '[Nome do Companheiro]: "Fala...". Termine com exatamente uma seção Escolhas: contendo '
+        "de 2 a 4 opções numeradas."
+    ).strip()
+    user = f"""
+Título da aventura: {adventure.title}
+Cenário: {adventure.setting}
+Tom: {adventure.tone}
+
+Grupo:
+{party_text or "Nenhum herói selecionado."}
+
+Histórico (Lore) relevante:
+{lore_text or "Nenhum histórico disponível."}
+
+Escreva a primeira cena da aventura estabelecendo o local, a tensão imediata e o que o grupo pode fazer agora.
+Limites estritos: menos de {MAX_DM_CHARS} caracteres e menos de {MAX_DM_WORDS} palavras.
+Escreva tudo exclusivamente em português do Brasil.
+""".strip()
+    intro = await ollama_service.chat_text(
+        system,
+        user,
+        model=ollama_service.chat_model,
+        temperature=0.8,
+        num_predict=480,
+    )
+    return trim_dm_text(intro), rag_mode
+
+
+async def create_adventure(
+    session: Session,
+    *,
+    scenario_id: str = "medieval",
+    title: str | None = None,
+    setting: str | None = None,
+    tone: str | None = None,
+    hero_ids: list[int] | None = None,
+    lore_document_ids: list[int] | None = None,
+    quick_start: bool = False,
+    ai_companions_count: int = 0,
+    ai_companions_archetypes: list[str] | None = None,
+) -> tuple[Adventure, str]:
+    scenario = SCENARIOS.get(scenario_id) or SCENARIOS["medieval"]
+    resolved_scenario_id = scenario["id"]
+    resolved_title = (title or "").strip() or scenario["name"]
+    resolved_setting = (setting or "").strip() or scenario["description"]
+    resolved_tone = (tone or "").strip() or scenario["subtitle"]
+
+    adventure = Adventure(
+        title=resolved_title,
+        scenario_id=resolved_scenario_id,
+        setting=resolved_setting,
+        tone=resolved_tone,
+        currency_label=scenario["currency_label"],
+        current_location=scenario["name"],
+        active_objective="Estabelecer a primeira cena.",
+        scene_summary=resolved_setting[:260],
+        choices_json=json.dumps(DEFAULT_OPENING_CHOICES, ensure_ascii=False),
+    )
+    session.add(adventure)
     session.commit()
-    session.refresh(state)
-    return state
+    session.refresh(adventure)
+
+    add_message(
+        session,
+        adventure.id,
+        "System",
+        f"Aventura criada em {scenario['name']}. Tom: {resolved_tone}.",
+        commit=False,
+    )
+    add_event(
+        session,
+        adventure.id,
+        "adventure_created",
+        {
+            "title": resolved_title,
+            "scenario_id": resolved_scenario_id,
+            "quick_start": quick_start,
+        },
+    )
+
+    cloned_any = False
+    if hero_ids and not quick_start:
+        for hero_id in hero_ids:
+            hero = session.get(Hero, hero_id)
+            if hero:
+                clone_hero_to_adventure(session, adventure.id, hero)
+                cloned_any = True
+
+    if quick_start or not cloned_any:
+        template = scenario["quick_start_hero"]
+        add_character(
+            session,
+            adventure.id,
+            hero_id=None,
+            name=template["name"],
+            ancestry=template["ancestry"],
+            character_class=template["character_class"],
+            backstory=template["backstory"],
+            inventory=template["inventory"],
+            is_human=True,
+            hp=10,
+            max_hp=10,
+            level=1,
+            xp=0,
+            currency=15,
+        )
+
+    if ai_companions_count > 0:
+        await generate_ai_companions(
+            session,
+            adventure.id,
+            resolved_scenario_id,
+            ai_companions_count,
+            ai_companions_archetypes,
+        )
+
+    if lore_document_ids:
+        set_adventure_lore(session, adventure.id, lore_document_ids)
+
+    rag_mode = await ensure_lore_pack_indexed(resolved_scenario_id)
+
+    try:
+        intro, intro_rag_mode = await generate_adventure_intro(session, adventure.id)
+        rag_mode = intro_rag_mode
+        if intro:
+            add_message(session, adventure.id, "DM", intro)
+            adventure, _ = await analyze_dm_turn(session, adventure.id, intro)
+            add_event(
+                session,
+                adventure.id,
+                "adventure_intro_generated",
+                {
+                    "location": adventure.current_location,
+                    "objective": adventure.active_objective,
+                    "choices": choices_from_state(adventure),
+                },
+            )
+            return adventure, rag_mode
+    except Exception as exc:
+        add_event(
+            session,
+            adventure.id,
+            "adventure_intro_fallback",
+            {"error": ollama_service.error_message(exc)},
+        )
+
+    opening_hook = trim_dm_text(str(scenario.get("opening_hook") or ""))
+    if opening_hook:
+        add_message(session, adventure.id, "DM", opening_hook)
+        hook_choices = extract_choices(opening_hook) or DEFAULT_OPENING_CHOICES
+        adventure.choices_json = json.dumps(hook_choices, ensure_ascii=False)
+        adventure.scene_summary = " ".join(format_summary_source(opening_hook).split()[:36])[:260]
+        adventure.updated_at = now_utc()
+        session.add(adventure)
+        session.commit()
+        session.refresh(adventure)
+    return adventure, rag_mode
 
 
-def choices_from_state(state: WorldState) -> list[str]:
+def rename_adventure(session: Session, adventure_id: int, title: str) -> Adventure:
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        raise LookupError("Aventura não encontrada.")
+    cleaned = title.strip()
+    if not cleaned:
+        raise ValueError("O título da aventura não pode ser vazio.")
+    adventure.title = cleaned[:120]
+    adventure.updated_at = now_utc()
+    session.add(adventure)
+    session.commit()
+    session.refresh(adventure)
+    return adventure
+
+
+def create_checkpoint(
+    session: Session,
+    adventure_id: int,
+    title: str | None = None,
+) -> Adventure:
+    source = session.get(Adventure, adventure_id)
+    if not source:
+        raise LookupError("Aventura não encontrada.")
+
+    checkpoint_title = (title or "").strip() or f"{source.title} (Checkpoint)"
+    cloned = Adventure(
+        title=checkpoint_title[:120],
+        scenario_id=source.scenario_id,
+        setting=source.setting,
+        tone=source.tone,
+        currency_label=source.currency_label,
+        current_location=source.current_location,
+        active_objective=source.active_objective,
+        scene_summary=source.scene_summary,
+        choices_json=source.choices_json,
+        parent_adventure_id=source.id,
+    )
+    session.add(cloned)
+    session.commit()
+    session.refresh(cloned)
+
+    for char in get_characters(session, source.id):
+        session.add(
+            AdventureCharacter(
+                adventure_id=cloned.id,
+                hero_id=char.hero_id,
+                name=char.name,
+                ancestry=char.ancestry,
+                character_class=char.character_class,
+                backstory=char.backstory,
+                inventory_json=json.dumps(normalize_inventory(char.inventory_json), ensure_ascii=False),
+                is_human=char.is_human,
+                hp=char.hp,
+                max_hp=char.max_hp,
+                level=char.level,
+                xp=char.xp,
+                currency=char.currency,
+            )
+        )
+
+    for msg in get_messages(session, source.id):
+        session.add(
+            AdventureMessage(
+                adventure_id=cloned.id,
+                speaker=msg.speaker,
+                content=msg.content,
+                created_at=msg.created_at,
+            )
+        )
+
+    for doc_id in get_adventure_lore_ids(session, source.id):
+        session.add(AdventureLore(adventure_id=cloned.id, lore_document_id=doc_id))
+
+    add_event(
+        session,
+        cloned.id,
+        "checkpoint_created",
+        {"source_adventure_id": source.id, "title": cloned.title},
+        commit=False,
+    )
+    session.commit()
+    session.refresh(cloned)
+    return cloned
+
+
+def delete_adventure(session: Session, adventure_id: int) -> None:
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        raise LookupError("Aventura não encontrada.")
+
+    children = session.exec(
+        select(Adventure).where(Adventure.parent_adventure_id == adventure_id)
+    ).all()
+    for child in children:
+        child.parent_adventure_id = None
+        session.add(child)
+
+    for roll in session.exec(select(DiceRoll).where(DiceRoll.adventure_id == adventure_id)).all():
+        session.delete(roll)
+    for pending in session.exec(
+        select(PendingRoll).where(PendingRoll.adventure_id == adventure_id)
+    ).all():
+        session.delete(pending)
+    for event in session.exec(
+        select(AdventureEvent).where(AdventureEvent.adventure_id == adventure_id)
+    ).all():
+        session.delete(event)
+    for link in session.exec(
+        select(AdventureLore).where(AdventureLore.adventure_id == adventure_id)
+    ).all():
+        session.delete(link)
+    for message in session.exec(
+        select(AdventureMessage).where(AdventureMessage.adventure_id == adventure_id)
+    ).all():
+        session.delete(message)
+    for character in session.exec(
+        select(AdventureCharacter).where(AdventureCharacter.adventure_id == adventure_id)
+    ).all():
+        session.delete(character)
+
+    session.delete(adventure)
+    session.commit()
+
+
+def choices_from_state(state: Adventure) -> list[str]:
     try:
         value = json.loads(state.choices_json)
         if isinstance(value, list):
             return clean_choice_list(value)
-    except json.JSONDecodeError:
+    except (TypeError, ValueError, json.JSONDecodeError):
         return []
     return []
 
@@ -419,164 +1033,14 @@ def clean_choice_list(value: Any) -> list[str]:
     return [choice for choice in choices if choice and not is_placeholder_choice(choice)]
 
 
-def get_pending_roll(session: Session, campaign_id: int) -> PendingRoll | None:
-    return session.exec(
-        select(PendingRoll)
-        .where(PendingRoll.campaign_id == campaign_id)
-        .where(PendingRoll.status == "pending")
-        .order_by(PendingRoll.created_at.desc())
-    ).first()
-
-
-async def build_dm_prompt(session: Session, campaign_id: int, action: str, game_session_id: int | None = None) -> str:
-    campaign = session.get(Campaign, campaign_id)
-    if game_session_id:
-        msg_turns = session.exec(
-            select(CampaignMessage)
-            .where(CampaignMessage.game_session_id == game_session_id)
-            .order_by(CampaignMessage.created_at)
-        ).all()[-10:]
-        recent = "\n".join(f"{turn.speaker}: {turn.content}" for turn in msg_turns)
-        characters = session.exec(
-            select(CharacterStatus)
-            .where(CharacterStatus.game_session_id == game_session_id)
-        ).all()
-    else:
-        turns = get_turns(session, campaign_id)[-10:]
-        recent = "\n".join(f"{turn.speaker}: {turn.content}" for turn in turns)
-        characters = get_characters(session, campaign_id)
-    
-    # Separate player characters from NPC/AI characters
-    human_characters = [c for c in characters if c.is_human]
-    ai_characters = [c for c in characters if not c.is_human]
-    
-    party = []
-    if human_characters:
-        party.append("Jogador Humano:")
-        for char in human_characters:
-            party.append(f"- {char.name}, {char.ancestry} {char.character_class}: {char.backstory}")
-    if ai_characters:
-        party.append("Companheiros de Grupo controlados por você (IA):")
-        for char in ai_characters:
-            party.append(f"- {char.name}, {char.ancestry} {char.character_class}: {char.backstory}")
-    party_text = "\n".join(party)
-
-    lore_pack = None
-    tone_override = None
-    if game_session_id:
-        game_session = session.get(GameSession, game_session_id)
-        if game_session and game_session.lore_pack:
-            from dndllm26.rag.lore_manager import LORE_PACKS
-            lore_pack = game_session.lore_pack
-            if lore_pack in LORE_PACKS:
-                tone_override = LORE_PACKS[lore_pack]["tone_prompt"]
-
-    if lore_pack:
-        lore = await rag_store.search(
-            action + "\n" + recent,
-            limit=4,
-            lore_pack=lore_pack,
-        )
-    else:
-        lore = await rag_store.search(
-            action + "\n" + recent,
-            limit=4,
-            document_ids=get_campaign_lore_ids(session, campaign_id),
-        )
-        
-    lore_text = "\n".join(
-        f"[{item['filename']}#{item['chunk_index']}] {item['text']}" for item in lore
-    )
-    
-    tone_str = tone_override or (campaign.tone if campaign else "")
-    setting_str = (LORE_PACKS[lore_pack]["name"] if (lore_pack and lore_pack in LORE_PACKS) else (campaign.setting if campaign else ""))
-
-    return f"""
-Campanha: {campaign.title if campaign else campaign_id}
-Cenário: {setting_str}
-Tom: {tone_str}
-
-Grupo:
-{party_text or "Nenhum membro do grupo foi adicionado ainda."}
-
-Turnos recentes:
-{recent}
-
-Histórico local relevante:
-{lore_text or "Nenhum histórico recuperado."}
-
-Referências de campanha selecionadas:
-{available_lore_documents(session, campaign_id) or "Nenhuma lore de campanha selecionada. Use regras do estilo D&D 5e."}
-
-Ação do jogador:
-{action}
-
-Continue a cena em português do Brasil. Inclua qualquer teste de atributo ou consequência necessária.
-Se houver companheiros de grupo da IA listados, você controla as ações e diálogos deles. Separe claramente a narrativa do Mestre das falas e ações desses companheiros (ex: [Nome do Companheiro]: 'Fala...').
-Escreva entre 120 e 180 palavras e mantenha-se abaixo de 1000 caracteres. Evite cabeçalhos markdown, marcadores em negrito e separadores.
-Retorne apenas a narração do Mestre (e falas/ações dos companheiros) e a seção Escolhas. Não explique o que sua resposta faz.
-Escreva tudo exclusivamente em português do Brasil.
-Termine com uma seção Escolhas contendo de 2 a 4 opções numeradas que sejam específicas para a cena atual, NPCs nomeados, ameaças ou pistas. Cada escolha deve ser uma ação jogável escrita em uma única frase. Não copie instruções ou use termos genéricos.
-""".strip()
-
-
-def _context_block(session: Session, campaign_id: int, game_session_id: int | None = None) -> str:
-    campaign = session.get(Campaign, campaign_id)
-    if game_session_id:
-        state = session.get(GameSession, game_session_id)
-        msg_turns = session.exec(
-            select(CampaignMessage)
-            .where(CampaignMessage.game_session_id == game_session_id)
-            .order_by(CampaignMessage.created_at)
-        ).all()[-12:]
-        char_statuses = session.exec(
-            select(CharacterStatus)
-            .where(CharacterStatus.game_session_id == game_session_id)
-        ).all()
-        party = "\n".join(
-            f"- {char.name}: {char.ancestry} {char.character_class}. {char.backstory}"
-            for char in char_statuses
-        )
-        recent = "\n".join(f"{turn.speaker}: {turn.content}" for turn in msg_turns)
-    else:
-        state = get_world_state(session, campaign_id)
-        turns = get_turns(session, campaign_id)[-12:]
-        characters = get_characters(session, campaign_id)
-        party = "\n".join(
-            f"- {char.name}: {char.ancestry} {char.character_class}. {char.backstory}"
-            for char in characters
-        )
-        recent = "\n".join(f"{turn.speaker}: {turn.content}" for turn in turns)
-        
-    return f"""
-Campaign: {campaign.title if campaign else campaign_id}
-Setting: {campaign.setting if campaign else ""}
-Tone: {campaign.tone if campaign else ""}
-Current location: {state.current_location}
-Objective: {state.active_objective}
-Scene summary: {state.scene_summary}
-Selected references: {available_lore_documents(session, campaign_id) or "None"}
-
-Party:
-{party or "No party members."}
-
-Recent turns:
-{recent or "No turns yet."}
-""".strip()
-
-
 def extract_choices(text: str) -> list[str]:
     cleaned = text.replace("\r\n", "\n")
-    choices_section = re.search(
-        r"(?:^|\n)\s*(?:choices|what do you do)[\?:]?\s*\n(?P<body>.*)$",
-        cleaned,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
+    choices_section = CHOICES_HEADER_RE.search(cleaned)
     if choices_section:
         cleaned = choices_section.group("body")
     patterns = [
         r"^\s*(?:\d+[\).\:]|-|\*)\s+(?:\*\*)?(.*?)(?:\*\*)?\s*$",
-        r"^\s*(?:Option\s+\d+[\:\).-])\s+(.*?)\s*$",
+        r"^\s*(?:Op[cç][aã]o|Escolha|Option)\s+\d+[\:\).-]\s*(.*?)\s*$",
     ]
     choices: list[str] = []
     for line in cleaned.splitlines():
@@ -610,6 +1074,12 @@ def is_placeholder_choice(choice: str) -> bool:
         "specific playable action",
         "the player can take",
         "option ",
+        "ação concisa",
+        "ação específica jogável",
+        "uma ação do jogador",
+        "opção ",
+        "escolha ",
+        "descreva uma ação",
     ]
     return any(text in normalized for text in blocked)
 
@@ -621,6 +1091,14 @@ def is_placeholder_text(value: str) -> bool:
         "one sentence scene summary",
         "scene summary",
         "current location",
+        "localização atual curta",
+        "local atual concreto",
+        "objetivo ativo imediato",
+        "objetivo imediato ativo",
+        "resumo de uma frase",
+        "resumo curto da cena",
+        "2 a 6 palavras",
+        "4 a 14 palavras",
     ]
     normalized = value.lower()
     return any(item in normalized for item in blocked)
@@ -635,343 +1113,117 @@ def clean_extracted_text(value: Any, fallback: str, limit: int, default: str) ->
     return text[:limit]
 
 
-async def update_world_from_dm_response(
-    session: Session,
-    campaign_id: int,
-    dm_text: str,
-    game_session_id: int | None = None,
-) -> WorldState | GameSession:
-    if game_session_id:
-        state = session.get(GameSession, game_session_id)
-    else:
-        state = get_world_state(session, campaign_id)
-        
-    choices = extract_choices(dm_text)
-    fallback_choices = choices or choices_from_state(state) or [
-        "Fazer uma pergunta de acompanhamento.",
-        "Inspecionar a área.",
-        "Seguir adiante com cuidado.",
-    ]
-    fallback = {
-        "location": state.current_location,
-        "objective": state.active_objective,
-        "summary": state.scene_summary,
-        "choices": fallback_choices,
-    }
-    extracted = await ollama_service.chat_json(
-        (
-            "Você é o modelo utilitário para um aplicativo web de D&D. O modelo principal do Mestre escreve "
-            "a narração; seu trabalho é convertê-la em um estado de UI compacto e ações dinâmicas para o jogador. "
-            "Retorne apenas JSON válido e não continue a história."
-        ),
-        f"""
-Narração do Mestre (DM):
-{dm_text}
-
-Retorne um JSON com os seguintes campos em português do Brasil:
-location: local atual concreto, 2 a 6 palavras
-objective: objetivo ativo imediato, 4 a 14 palavras
-summary: resumo de uma frase da cena atual
-choices: array de 2 a 4 strings (não objetos). Cada string deve ser uma ação concisa do jogador específica para a cena, com menos de 90 caracteres
-
-Regras de escolha:
-- Use substantivos concretos da cena quando possível.
-- Inclua uma mistura de opções de investigação, social, viagem ou risco quando relevante.
-- Não peça rolagens de dados no texto da escolha.
-- Não invente resultados, recompensas ou sucesso.
-- Não retorne objetos como {{"action": "..."}}, apenas strings normais.
-- Escreva tudo em português do Brasil.
-
-Não use rótulos ou marcadores como "localização atual curta",
-"objetivo imediato ativo", "resumo da cena de uma frase" ou "ação específica jogável".
-""".strip(),
-        fallback,
-    )
-    utility_choices = clean_choice_list(extracted.get("choices", []))
-    choices = utility_choices or choices
-    choices = [choice[:140] for choice in choices][:4]
-    state.current_location = clean_extracted_text(
-        extracted.get("location"),
-        state.current_location,
-        120,
-        "Local desconhecido",
-    )
-    state.active_objective = clean_extracted_text(
-        extracted.get("objective"),
-        state.active_objective,
-        180,
-        "Escolha o próximo movimento.",
-    )
-    fallback_summary = " ".join(format_summary_source(dm_text).split()[:42])
-    summary = extracted.get("summary") or fallback_summary or state.scene_summary
-    state.scene_summary = clean_extracted_text(
-        summary,
-        fallback_summary or state.scene_summary,
-        260,
-        "A cena está se desenrolando.",
-    )
-
-    if choices:
-        state.choices_json = json.dumps(choices)
-    state.updated_at = now_utc()
-    session.add(state)
-    add_event(
-        session,
-        campaign_id,
-        "choices_updated",
-        {
-            "choices": choices_from_state(state),
-            "location": state.current_location,
-            "objective": state.active_objective,
-            "summary": state.scene_summary,
-        },
-        commit=False,
-    )
-    session.commit()
-    session.refresh(state)
-    return state
-
-
 def format_summary_source(text: str) -> str:
     return re.sub(r"(\*\*|#{1,6}\s|---+)", "", text).strip()
 
 
-def _fallback_roll_decision(action: str) -> dict[str, Any]:
-    lower = action.lower()
-    checks = [
-        (("sneak", "hide", "stealth", "furtivo", "esconder", "furtividade"), "Destreza", "Furtividade", 13),
-        (("persuade", "convince", "lie", "deceive", "rumor", "persuadir", "convencer", "mentir", "enganar", "boato"), "Carisma", "Persuasão", 12),
-        (("search", "inspect", "investigate", "study", "procurar", "inspecionar", "investigar", "estudar"), "Inteligência", "Investigação", 12),
-        (("listen", "notice", "watch", "spot", "ouvir", "notar", "observar", "perceber"), "Sabedoria", "Percepção", 12),
-        (("climb", "force", "break", "lift", "escalar", "forçar", "quebrar", "levantar"), "Força", "Atletismo", 13),
-        (("attack", "strike", "shoot", "stab", "atacar", "golpear", "atirar", "esfaquear"), "Força ou Destreza", "Ataque", 12),
-    ]
-    for words, ability, skill, dc in checks:
-        if any(word in lower for word in words):
-            return {
-                "requires_roll": True,
-                "narration": f"{action[:120]}",
-                "formula": "1d20+2",
-                "ability": ability,
-                "skill": skill,
-                "dc": dc,
-                "reason": concise_roll_reason(action, skill),
-            }
-    return {
-        "requires_roll": False,
-        "narration": "",
-        "formula": "1d20",
-        "ability": "Atributo",
-        "skill": None,
-        "dc": 10,
-        "reason": "",
-    }
-
-
-async def decide_roll(session: Session, campaign_id: int, action: str, game_session_id: int | None = None) -> dict[str, Any]:
-    fallback = _fallback_roll_decision(action)
-    system = (
-        "Você é o árbitro de regras utilitário para um jogo de D&D. O Mestre principal "
-        "narra; seu trabalho é decidir se a ação do jogador precisa de um teste de dados. "
-        "Retorne apenas JSON."
+def _context_block(session: Session, adventure_id: int) -> str:
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        return ""
+    messages = get_messages(session, adventure_id)[-12:]
+    characters = get_characters(session, adventure_id)
+    party = "\n".join(
+        f"- {char.name}: {char.ancestry} {char.character_class}. {char.backstory}"
+        for char in characters
     )
-    user = f"""
-{_context_block(session, campaign_id, game_session_id)}
+    recent = "\n".join(f"{msg.speaker}: {msg.content}" for msg in messages)
+    return f"""
+Aventura: {adventure.title}
+Cenário: {adventure.setting}
+Tom: {adventure.tone}
+Moeda: {adventure.currency_label}
+Local atual: {adventure.current_location}
+Objetivo: {adventure.active_objective}
+Resumo da cena: {adventure.scene_summary}
+Referências selecionadas: {available_lore_documents(session, adventure_id) or "Nenhuma"}
+
+Grupo:
+{party or "Nenhum membro no grupo."}
+
+Turnos recentes:
+{recent or "Nenhum turno registrado ainda."}
+""".strip()
+
+
+async def build_dm_prompt_with_meta(
+    session: Session,
+    adventure_id: int,
+    action: str,
+) -> tuple[str, str]:
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        raise LookupError("Aventura não encontrada.")
+    messages = get_messages(session, adventure_id)[-10:]
+    recent = "\n".join(f"{msg.speaker}: {msg.content}" for msg in messages)
+    characters = get_characters(session, adventure_id)
+    party_text = _format_party_text(characters)
+
+    doc_ids = get_adventure_lore_ids(session, adventure_id)
+    lore, rag_mode = await rag_store.search_with_mode(
+        action + "\n" + recent,
+        limit=4,
+        scenario_id=adventure.scenario_id,
+        document_ids=doc_ids or None,
+    )
+    lore_text = "\n".join(
+        f"[{item['filename']}#{item['chunk_index']}] {item['text']}" for item in lore
+    )
+
+    prompt = f"""
+Aventura: {adventure.title}
+Cenário: {adventure.setting}
+Tom: {adventure.tone}
+Moeda: {adventure.currency_label}
+
+Grupo:
+{party_text or "Nenhum membro do grupo foi adicionado ainda."}
+
+Turnos recentes:
+{recent}
+
+Histórico local relevante:
+{lore_text or "Nenhum histórico recuperado."}
+
+Referências selecionadas:
+{available_lore_documents(session, adventure_id) or "Nenhuma referência externa selecionada. Use o tom do cenário ativo e regras d20 narrativas."}
 
 Ação do jogador:
 {action}
 
-Retorne um JSON com os seguintes campos (textos em português do Brasil):
-requires_roll: boolean
-narration: texto curto opcional de preparação antes da rolagem
-formula: fórmula do dado, geralmente 1d20 mais um modificador pequeno como 1d20+2
-ability: nome do atributo (ex: Força, Destreza, Constituição, Inteligência, Sabedoria, Carisma)
-skill: perícia correspondente (ou null)
-dc: número inteiro de 5 a 25 (Classe de Dificuldade)
-reason: justificativa curta de por que a rolagem é necessária
-
-Exija uma rolagem apenas quando a falha criar uma consequência interessante.
-Não exija rolagem para navegação simples, conversas comuns ou ações seguras.
-Use o contexto do personagem atual ao escolher o atributo e a perícia mais prováveis.
-A justificativa (reason) e a narração devem ser apenas sobre esta ação.
-Escreva todos os campos de texto (narration, reason, ability, skill) em português do Brasil.
+Continue a cena em português do Brasil. Inclua qualquer teste de atributo ou consequência necessária.
+Se houver companheiros de grupo da IA listados, você controla as ações e diálogos deles. Separe claramente a narrativa do Mestre das falas e ações desses companheiros (ex: [Nome do Companheiro]: "Fala...").
+Escreva entre 140 e 260 palavras e mantenha-se abaixo de {MAX_DM_CHARS} caracteres. Evite cabeçalhos markdown, marcadores em negrito e separadores.
+Retorne apenas a narração do Mestre (e falas/ações dos companheiros) e a seção Escolhas:. Não explique o que sua resposta faz.
+Escreva tudo exclusivamente em português do Brasil.
+Termine com uma seção Escolhas: contendo de 2 a 4 opções numeradas que sejam específicas para a cena atual, NPCs nomeados, ameaças ou pistas. Cada escolha deve ser uma ação jogável escrita em uma única frase. Não copie instruções ou use termos genéricos.
 """.strip()
-    decision = await ollama_service.chat_json(system, user, fallback)
-    merged = {**fallback, **decision}
-    try:
-        merged["formula"] = normalize_formula(str(merged.get("formula") or "1d20"))
-    except ValueError:
-        merged["formula"] = fallback["formula"]
-    try:
-        merged["dc"] = max(5, min(25, int(merged.get("dc") or 10)))
-    except (TypeError, ValueError):
-        merged["dc"] = fallback["dc"]
-    merged["requires_roll"] = bool(merged.get("requires_roll"))
-    merged["reason"] = clean_roll_text(
-        merged.get("reason"),
-        concise_roll_reason(action, str(merged.get("skill") or merged.get("ability") or "check")),
-    )
-    merged["narration"] = clean_roll_text(merged.get("narration"), action[:140])
-    return merged
+    return prompt, rag_mode
 
 
-def concise_roll_reason(action: str, skill: str | None) -> str:
-    label = skill or "check"
-    clean_action = clean_choice_value(action).rstrip(".")
-    if len(clean_action) > 90:
-        clean_action = clean_action[:90].rsplit(" ", 1)[0]
-    return f"{label}: {clean_action}"
-
-
-def clean_roll_text(value: Any, fallback: str) -> str:
-    text = clean_choice_value(value).strip()
-    bad_fragments = [
-        "you have three options",
-        "you have 3 options",
-        "option 1",
-        "option 2",
-        "option 3",
-        "this message establishes",
-    ]
-    if not text or any(fragment in text.lower() for fragment in bad_fragments):
-        text = fallback
-    return text[:180]
-
-
-def create_pending_roll(
+async def build_roll_resolution_prompt_with_meta(
     session: Session,
-    campaign_id: int,
-    action: str,
-    decision: dict[str, Any],
-) -> PendingRoll:
-    pending = PendingRoll(
-        campaign_id=campaign_id,
-        action_text=action,
-        formula=str(decision["formula"]),
-        ability=str(decision.get("ability") or "Ability"),
-        skill=decision.get("skill"),
-        dc=int(decision["dc"]),
-        reason=str(decision.get("reason") or "Resolve the uncertain outcome."),
-        narration=str(decision.get("narration") or ""),
-    )
-    session.add(pending)
-    session.commit()
-    session.refresh(pending)
-    add_event(
-        session,
-        campaign_id,
-        "roll_required",
-        {
-            "pending_roll_id": pending.id,
-            "formula": pending.formula,
-            "ability": pending.ability,
-            "skill": pending.skill,
-            "dc": pending.dc,
-            "reason": pending.reason,
-            "narration": pending.narration,
-        },
-    )
-    return pending
-
-
-def perform_pending_roll(session: Session, campaign_id: int, pending_roll_id: int) -> DiceRoll:
-    pending = session.get(PendingRoll, pending_roll_id)
-    if not pending or pending.campaign_id != campaign_id:
-        raise ValueError("Pending roll not found.")
-    if pending.status != "pending":
-        raise ValueError("Roll has already been resolved.")
-    result = roll_formula(pending.formula)
-    outcome = outcome_for(result.total, pending.dc)
-    roll = DiceRoll(
-        campaign_id=campaign_id,
-        pending_roll_id=pending.id,
-        formula=result.formula,
-        rolls_json=json.dumps(result.rolls),
-        modifier=result.modifier,
-        total=result.total,
-        dc=pending.dc,
-        outcome=outcome,
-        reason=pending.reason,
-    )
-    pending.status = "resolved"
-    pending.resolved_at = now_utc()
-    session.add(roll)
-    session.add(pending)
-    add_event(
-        session,
-        campaign_id,
-        "dice_rolled",
-        {
-            "pending_roll_id": pending.id,
-            "formula": result.formula,
-            "rolls": result.rolls,
-            "modifier": result.modifier,
-            "total": result.total,
-            "dc": pending.dc,
-            "outcome": outcome,
-            "reason": pending.reason,
-        },
-        commit=False,
-    )
-    session.commit()
-    session.refresh(roll)
-    return roll
-
-
-async def build_roll_resolution_prompt(
-    session: Session,
-    campaign_id: int,
+    adventure_id: int,
     pending: PendingRoll,
     roll: DiceRoll,
-    game_session_id: int | None = None,
-) -> str:
-    lore_pack = None
-    if game_session_id:
-        game_session = session.get(GameSession, game_session_id)
-        if game_session and game_session.lore_pack:
-            lore_pack = game_session.lore_pack
-
-    if lore_pack:
-        lore = await rag_store.search(
-            pending.action_text,
-            limit=4,
-            lore_pack=lore_pack,
-        )
-    else:
-        lore = await rag_store.search(
-            pending.action_text,
-            limit=4,
-            document_ids=get_campaign_lore_ids(session, campaign_id),
-        )
+) -> tuple[str, str]:
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        raise LookupError("Aventura não encontrada.")
+    doc_ids = get_adventure_lore_ids(session, adventure_id)
+    lore, rag_mode = await rag_store.search_with_mode(
+        pending.action_text,
+        limit=4,
+        scenario_id=adventure.scenario_id,
+        document_ids=doc_ids or None,
+    )
     lore_text = "\n".join(
         f"[{item['filename']}#{item['chunk_index']}] {item['text']}" for item in lore
     )
-    
-    if game_session_id:
-        characters = session.exec(
-            select(CharacterStatus)
-            .where(CharacterStatus.game_session_id == game_session_id)
-        ).all()
-    else:
-        characters = get_characters(session, campaign_id)
-        
-    # Separate player characters from NPC/AI characters
-    human_characters = [c for c in characters if c.is_human]
-    ai_characters = [c for c in characters if not c.is_human]
-    
-    party = []
-    if human_characters:
-        party.append("Jogador Humano:")
-        for char in human_characters:
-            party.append(f"- {char.name}, {char.ancestry} {char.character_class}: {char.backstory}")
-    if ai_characters:
-        party.append("Companheiros de Grupo controlados por você (IA):")
-        for char in ai_characters:
-            party.append(f"- {char.name}, {char.ancestry} {char.character_class}: {char.backstory}")
-    party_text = "\n".join(party)
+    party_text = _format_party_text(get_characters(session, adventure_id))
 
-    return f"""
-{_context_block(session, campaign_id, game_session_id)}
+    prompt = f"""
+{_context_block(session, adventure_id)}
 
 Ação do jogador:
 {pending.action_text}
@@ -994,253 +1246,472 @@ Grupo:
 
 Resolva a ação como o Mestre em português do Brasil. Reflita o resultado do dado diretamente na história.
 Em caso de sucesso, recompense o progresso. Em caso de falha, adicione uma complicação sem bloquear o jogo.
-Se houver companheiros de grupo da IA, você também controla as ações e diálogos deles. Separe claramente a narrativa do Mestre das falas e ações dos companheiros (ex: [Nome do Companheiro]: 'Fala...').
-Escreva entre 120 e 180 palavras e mantenha-se abaixo de 1000 caracteres. Evite cabeçalhos markdown, marcadores em negrito e separadores.
-Retorne apenas a narração do Mestre (e falas/ações dos companheiros) e a seção Escolhas. Não explique o que sua resposta faz.
+Se houver companheiros de grupo da IA, você também controla as ações e diálogos deles. Separe claramente a narrativa do Mestre das falas e ações dos companheiros (ex: [Nome do Companheiro]: "Fala...").
+Escreva entre 140 e 260 palavras e mantenha-se abaixo de {MAX_DM_CHARS} caracteres. Evite cabeçalhos markdown, marcadores em negrito e separadores.
+Retorne apenas a narração do Mestre (e falas/ações dos companheiros) e a seção Escolhas:. Não explique o que sua resposta faz.
 Escreva tudo exclusivamente em português do Brasil.
-Termine com uma seção Escolhas contendo de 2 a 4 opções numeradas que sejam específicas para a cena atual, NPCs nomeados, ameaças ou pistas. Cada escolha deve ser uma ação jogável escrita em uma única frase. Não copie instruções ou use termos genéricos.
+Termine com uma seção Escolhas: contendo de 2 a 4 opções numeradas que sejam específicas para a cena atual, NPCs nomeados, ameaças ou pistas. Cada escolha deve ser uma ação jogável escrita em uma única frase. Não copie instruções ou use termos genéricos.
 """.strip()
+    return prompt, rag_mode
 
 
-def add_session_message(session: Session, game_session_id: int, speaker: str, content: str) -> CampaignMessage:
-    msg = CampaignMessage(game_session_id=game_session_id, speaker=speaker, content=content)
-    session.add(msg)
-    
-    # Also update GameSession's updated_at timestamp
-    game_session = session.get(GameSession, game_session_id)
-    if game_session:
-        game_session.updated_at = now_utc()
-        session.add(game_session)
-        
-    session.commit()
-    session.refresh(msg)
-    return msg
-
-
-def create_game_session(session: Session, campaign_id: int, name: str, lore_pack: str | None = None) -> GameSession:
-    campaign = session.get(Campaign, campaign_id)
-    if not campaign:
-        raise ValueError("Campaign not found")
-        
-    world_state = session.exec(
-        select(WorldState).where(WorldState.campaign_id == campaign_id)
-    ).first()
-    
-    current_location = world_state.current_location if world_state else "Abertura da campanha"
-    active_objective = world_state.active_objective if world_state else "Estabelecer a primeira cena."
-    scene_summary = world_state.scene_summary if world_state else ""
-    choices_json = world_state.choices_json if world_state else json.dumps([
-        "Procurar trabalho ou boatos.",
-        "Encontrar um lugar seguro para descansar.",
-        "Estudar os problemas locais.",
-    ])
-    
-    game_session = GameSession(
-        campaign_id=campaign_id,
-        name=name,
-        lore_pack=lore_pack,
-        current_location=current_location,
-        active_objective=active_objective,
-        scene_summary=scene_summary,
-        choices_json=choices_json
-    )
-    session.add(game_session)
-    session.commit()
-    session.refresh(game_session)
-    
-    # Snapshot characters
-    characters = session.exec(
-        select(Character).where(Character.campaign_id == campaign_id)
-    ).all()
-    for char in characters:
-        status = CharacterStatus(
-            game_session_id=game_session.id,
-            character_id=char.id,
-            name=char.name,
-            ancestry=char.ancestry,
-            character_class=char.character_class,
-            backstory=char.backstory,
-            inventory=char.inventory_json,
-            is_human=char.is_human,
-            hp=10,
-            max_hp=10,
-            level=1,
-            xp=0,
-            gold=0
-        )
-        session.add(status)
-        
-    # Snapshot turns
-    turns = session.exec(
-        select(Turn).where(Turn.campaign_id == campaign_id).order_by(Turn.created_at)
-    ).all()
-    for turn in turns:
-        msg = CampaignMessage(
-            game_session_id=game_session.id,
-            speaker=turn.speaker,
-            content=turn.content,
-            created_at=turn.created_at
-        )
-        session.add(msg)
-        
-    session.commit()
-    session.refresh(game_session)
-    return game_session
-
-
-def delete_game_session(session: Session, game_session_id: int) -> None:
-    game_session = session.get(GameSession, game_session_id)
-    if not game_session:
-        raise ValueError("Session not found")
-        
-    characters = session.exec(
-        select(CharacterStatus).where(CharacterStatus.game_session_id == game_session_id)
-    ).all()
-    for char in characters:
-        session.delete(char)
-        
-    messages = session.exec(
-        select(CampaignMessage).where(CampaignMessage.game_session_id == game_session_id)
-    ).all()
-    for msg in messages:
-        session.delete(msg)
-        
-    session.delete(game_session)
-    session.commit()
-
-
-async def extract_status_updates(
+def apply_character_updates(
     session: Session,
-    campaign_id: int,
+    characters: list[AdventureCharacter],
+    updates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    applied_updates: list[dict[str, Any]] = []
+    if not characters or not isinstance(updates, list):
+        return applied_updates
+
+    for up in updates:
+        if not isinstance(up, dict):
+            continue
+        name = str(up.get("name") or "").strip()
+        if not name:
+            continue
+        char = None
+        name_lower = name.lower()
+        for candidate in characters:
+            cand_lower = candidate.name.lower()
+            if cand_lower in name_lower or name_lower in cand_lower:
+                char = candidate
+                break
+        if not char:
+            continue
+
+        previous_level = char.level
+        hp_change = _safe_int(up.get("hp_change", 0))
+        if hp_change != 0:
+            char.hp = max(0, min(char.max_hp, char.hp + hp_change))
+
+        xp_gained = _safe_int(up.get("xp_gained", 0))
+        if xp_gained > 0:
+            char.xp += xp_gained
+            while char.xp >= char.level * 100:
+                next_level_xp = char.level * 100
+                char.level += 1
+                char.xp -= next_level_xp
+                char.max_hp += 5
+                char.hp = char.max_hp
+
+        raw_currency = up.get("currency_gained")
+        if raw_currency is None:
+            raw_currency = up.get("gold_gained", 0)
+        currency_gained = _safe_int(raw_currency)
+        if currency_gained != 0:
+            char.currency = max(0, char.currency + currency_gained)
+
+        current_inv = normalize_inventory(char.inventory_json)
+
+        items_added = up.get("items_added", [])
+        added_to_alert: list[dict[str, str]] = []
+        if isinstance(items_added, list):
+            used_ids = {item["id"] for item in current_inv}
+            for raw_item in items_added:
+                normalized_list = normalize_inventory([raw_item])
+                if not normalized_list:
+                    continue
+                new_item = normalized_list[0]
+                while new_item["id"] in used_ids:
+                    new_item["id"] = uuid.uuid4().hex[:8]
+                used_ids.add(new_item["id"])
+                current_inv.append(new_item)
+                added_to_alert.append(new_item)
+
+        items_removed = up.get("items_removed", [])
+        removed_to_alert: list[dict[str, str]] = []
+        if isinstance(items_removed, list):
+            for item_name in items_removed:
+                needle = str(item_name or "").strip().lower()
+                if not needle:
+                    continue
+                for idx, existing in enumerate(current_inv):
+                    existing_name = existing["name"].lower()
+                    if needle in existing_name or existing_name in needle:
+                        removed_to_alert.append(current_inv.pop(idx))
+                        break
+
+        has_change = bool(
+            hp_change != 0
+            or xp_gained > 0
+            or currency_gained != 0
+            or added_to_alert
+            or removed_to_alert
+            or char.level > previous_level
+        )
+        if not has_change:
+            continue
+
+        char.inventory_json = json.dumps(current_inv, ensure_ascii=False)
+        session.add(char)
+        applied_updates.append(
+            {
+                "character_id": char.id,
+                "name": char.name,
+                "xp_gained": xp_gained,
+                "currency_gained": currency_gained,
+                "hp_change": hp_change,
+                "level_up": char.level > previous_level,
+                "level": char.level,
+                "items_added": added_to_alert,
+                "items_removed": removed_to_alert,
+            }
+        )
+
+    return applied_updates
+
+
+async def analyze_dm_turn(
+    session: Session,
+    adventure_id: int,
     dm_text: str,
-    game_session_id: int,
-) -> list[dict]:
-    # We query the utility LLM to parse updates from the narrative
-    characters = session.exec(
-        select(CharacterStatus).where(CharacterStatus.game_session_id == game_session_id)
-    ).all()
-    
-    char_names = ", ".join(c.name for c in characters)
-    
+) -> tuple[Adventure, list[dict[str, Any]]]:
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        raise LookupError("Aventura não encontrada.")
+    characters = get_characters(session, adventure_id)
+
+    parsed_choices = extract_choices(dm_text)
+    fallback_choices = parsed_choices or choices_from_state(adventure) or DEFAULT_OPENING_CHOICES
+    fallback = {
+        "location": adventure.current_location,
+        "objective": adventure.active_objective,
+        "summary": adventure.scene_summary,
+        "choices": fallback_choices,
+        "character_updates": [],
+    }
+    char_names = ", ".join(c.name for c in characters) if characters else "Nenhum"
     system = (
-        "Você é o motor de regras de D&D. Analise a narração do Mestre (DM) "
-        "e identifique se algum personagem recebeu/perdeu XP, ouro, HP ou itens. "
-        "Personagens no grupo: " + char_names + ". Retorne APENAS um objeto JSON."
+        "Você é o analisador utilitário de turnos para um RPG de mesa narrativo em português do Brasil. "
+        "Converta a narração do Mestre em estado de cena compacto, escolhas dinâmicas e mudanças reais "
+        "de status/inventário do grupo. Retorne apenas JSON válido e não continue a história."
     )
-    
     user = f"""
 Narração do Mestre:
 {dm_text}
 
-Analise a narração e retorne as atualizações de estado do grupo seguindo exatamente este formato JSON:
+Moeda do cenário: {adventure.currency_label}
+Personagens no grupo (para character_updates): {char_names}
+
+Retorne exclusivamente um objeto JSON válido em português do Brasil com este formato:
 {{
+  "location": "local atual concreto (2 a 6 palavras)",
+  "objective": "objetivo ativo imediato (4 a 14 palavras)",
+  "summary": "resumo curto da cena em uma frase",
+  "choices": ["2 a 4 strings concisas de ações jogáveis (< 90 chars)"],
   "character_updates": [
     {{
       "name": "Nome do Personagem",
       "xp_gained": 0,
-      "gold_gained": 0,
+      "currency_gained": 0,
       "hp_change": 0,
       "items_added": [
         {{
           "name": "Nome do Item",
           "type": "consumable | weapon | armor | utility",
-          "effect": "Descrição curta do efeito (ex: cura 5 HP)"
+          "effect": "Descrição curta do efeito"
         }}
       ],
-      "items_removed": ["Nome do Item a remover"]
+      "items_removed": ["Nome do Item removido"]
     }}
   ]
 }}
-Retorne apenas JSON válido. Se não houver mudanças, retorne um array vazio de character_updates.
+
+Regras:
+- Não invente recompensas, dano ou itens que não estejam explícitos na narração.
+- Se não houver mudanças nos personagens, retorne "character_updates": [].
+- As escolhas devem ser strings simples (não objetos), sem pedir rolagens de dados.
+- Escreva todos os campos de texto em português do Brasil.
 """.strip()
-    
-    fallback = {"character_updates": []}
-    response = await ollama_service.chat_json(system, user, fallback)
-    
-    updates = response.get("character_updates", [])
-    applied_updates = []
-    
-    import uuid
-    for up in updates:
-        name = up.get("name", "")
-        # Find matching character status
-        char_status = None
-        for c in characters:
-            if c.name.lower() in name.lower() or name.lower() in c.name.lower():
-                char_status = c
-                break
-        
-        if not char_status:
-            continue
-            
-        previous_level = char_status.level
-        
-        # Apply HP change
-        hp_change = int(up.get("hp_change", 0))
-        if hp_change != 0:
-            char_status.hp = max(0, min(char_status.max_hp, char_status.hp + hp_change))
-            
-        # Apply XP and handle Level Up!
-        xp_gained = int(up.get("xp_gained", 0))
-        if xp_gained > 0:
-            char_status.xp += xp_gained
-            next_level_xp = char_status.level * 100
-            if char_status.xp >= next_level_xp:
-                char_status.level += 1
-                char_status.xp -= next_level_xp
-                char_status.max_hp += 5
-                char_status.hp = char_status.max_hp
-                
-        # Apply gold
-        gold_gained = int(up.get("gold_gained", 0))
-        if gold_gained != 0:
-            char_status.gold = max(0, char_status.gold + gold_gained)
-            
-        # Apply inventory changes
-        current_inv = []
-        try:
-            current_inv = json.loads(char_status.inventory)
-            if not isinstance(current_inv, list):
-                current_inv = []
-        except:
-            current_inv = []
-            
-        # Add items
-        items_added = up.get("items_added", [])
-        added_to_alert = []
-        for item in items_added:
-            new_item = {
-                "id": str(uuid.uuid4())[:8],
-                "name": item.get("name", "Item desconhecido"),
-                "type": item.get("type", "utility"),
-                "effect": item.get("effect", "Sem efeito mecânico")
-            }
-            current_inv.append(new_item)
-            added_to_alert.append(new_item)
-            
-        # Remove items
-        items_removed = up.get("items_removed", [])
-        removed_to_alert = []
-        for item_name in items_removed:
-            for idx, item in enumerate(current_inv):
-                if item_name.lower() in item["name"].lower() or item["name"].lower() in item_name.lower():
-                    removed_to_alert.append(current_inv.pop(idx))
-                    break
-                    
-        char_status.inventory = json.dumps(current_inv)
-        session.add(char_status)
-        
-        applied_updates.append({
-            "character_id": char_status.character_id,
-            "name": char_status.name,
-            "xp_gained": xp_gained,
-            "gold_gained": gold_gained,
-            "hp_change": hp_change,
-            "level_up": char_status.level > previous_level,
-            "level": char_status.level,
-            "items_added": added_to_alert,
-            "items_removed": removed_to_alert
-        })
-        
+
+    extracted = await ollama_service.chat_json(system, user, fallback, num_predict=800)
+    utility_choices = clean_choice_list(extracted.get("choices", []))
+    choices = utility_choices or parsed_choices
+    choices = [choice[:140] for choice in choices][:4]
+    adventure.current_location = clean_extracted_text(
+        extracted.get("location"),
+        adventure.current_location,
+        120,
+        "Local desconhecido",
+    )
+    adventure.active_objective = clean_extracted_text(
+        extracted.get("objective"),
+        adventure.active_objective,
+        180,
+        "Escolha o próximo movimento.",
+    )
+    fallback_summary = " ".join(format_summary_source(dm_text).split()[:42])
+    summary = extracted.get("summary") or fallback_summary or adventure.scene_summary
+    adventure.scene_summary = clean_extracted_text(
+        summary,
+        fallback_summary or adventure.scene_summary,
+        260,
+        "A cena está se desenrolando.",
+    )
+    if choices:
+        adventure.choices_json = json.dumps(choices, ensure_ascii=False)
+    adventure.updated_at = now_utc()
+    session.add(adventure)
+
+    applied_updates: list[dict[str, Any]] = []
+    raw_updates = extracted.get("character_updates", [])
+    if characters and isinstance(raw_updates, list) and raw_updates:
+        applied_updates = apply_character_updates(session, characters, raw_updates)
+
+    add_event(
+        session,
+        adventure_id,
+        "choices_updated",
+        {
+            "choices": choices_from_state(adventure),
+            "location": adventure.current_location,
+            "objective": adventure.active_objective,
+            "summary": adventure.scene_summary,
+        },
+        commit=False,
+    )
     session.commit()
-    return applied_updates
+    session.refresh(adventure)
+    return adventure, applied_updates
+
+
+def concise_roll_reason(action: str, skill: str | None) -> str:
+    label = skill or "teste"
+    clean_action = clean_choice_value(action).rstrip(".")
+    if len(clean_action) > 90:
+        clean_action = clean_action[:90].rsplit(" ", 1)[0]
+    return f"{label}: {clean_action}"
+
+
+def clean_roll_text(value: Any, fallback: str) -> str:
+    text = clean_choice_value(value).strip()
+    bad_fragments = [
+        "you have three options",
+        "you have 3 options",
+        "option 1",
+        "option 2",
+        "option 3",
+        "this message establishes",
+        "opção 1",
+        "opção 2",
+    ]
+    if not text or any(fragment in text.lower() for fragment in bad_fragments):
+        text = fallback
+    return text[:180]
+
+
+def _fallback_roll_decision(action: str) -> dict[str, Any]:
+    lower = action.lower()
+    checks = [
+        (("esconder", "furtiv", "esgueirar", "invadir", "sneak", "stealth"), "Destreza", "Furtividade", 13),
+        (("persuadir", "convencer", "mentir", "enganar", "blefar", "negociar"), "Carisma", "Persuasão", 12),
+        (("procurar", "inspecionar", "investigar", "estudar", "examinar", "decifrar"), "Inteligência", "Investigação", 12),
+        (("ouvir", "notar", "observar", "perceber", "rastrear"), "Sabedoria", "Percepção", 12),
+        (("escalar", "forçar", "quebrar", "levantar", "empurrar"), "Força", "Atletismo", 13),
+        (("atacar", "golpear", "atirar", "esfaquear", "disparar"), "Força ou Destreza", "Ataque", 12),
+    ]
+    for words, ability, skill, dc in checks:
+        if any(word in lower for word in words):
+            return {
+                "requires_roll": True,
+                "narration": action[:120],
+                "formula": "1d20+2",
+                "ability": ability,
+                "skill": skill,
+                "dc": dc,
+                "reason": concise_roll_reason(action, skill),
+            }
+    return {
+        "requires_roll": False,
+        "narration": "",
+        "formula": "1d20",
+        "ability": "Atributo",
+        "skill": None,
+        "dc": 10,
+        "reason": "",
+    }
+
+
+async def decide_roll(session: Session, adventure_id: int, action: str) -> dict[str, Any]:
+    fallback = _fallback_roll_decision(action)
+    system = (
+        "Você é o árbitro de regras utilitário para um RPG de mesa narrativo em português do Brasil. "
+        "O Mestre principal narra; seu trabalho é decidir se a ação do jogador precisa de um teste d20. "
+        "Retorne apenas JSON."
+    )
+    user = f"""
+{_context_block(session, adventure_id)}
+
+Ação do jogador:
+{action}
+
+Retorne um JSON com os seguintes campos (textos em português do Brasil):
+requires_roll: boolean
+narration: texto curto opcional de preparação antes da rolagem
+formula: fórmula do dado, geralmente 1d20 mais um modificador pequeno como 1d20+2
+ability: nome do atributo (Força, Destreza, Constituição, Inteligência, Sabedoria ou Carisma)
+skill: perícia correspondente (ou null)
+dc: número inteiro de 5 a 25 (Classe de Dificuldade)
+reason: justificativa curta de por que a rolagem é necessária
+
+Exija uma rolagem apenas quando a falha criar uma consequência interessante.
+Não exija rolagem para navegação simples, conversas comuns ou ações seguras.
+Escreva todos os campos de texto (narration, reason, ability, skill) em português do Brasil.
+""".strip()
+    decision = await ollama_service.chat_json(system, user, fallback)
+    merged = {**fallback, **decision}
+    try:
+        merged["formula"] = normalize_formula(str(merged.get("formula") or "1d20"))
+    except ValueError:
+        merged["formula"] = fallback["formula"]
+    try:
+        merged["dc"] = max(5, min(25, int(merged.get("dc") or 10)))
+    except (TypeError, ValueError):
+        merged["dc"] = fallback["dc"]
+    merged["requires_roll"] = bool(merged.get("requires_roll"))
+    merged["reason"] = clean_roll_text(
+        merged.get("reason"),
+        concise_roll_reason(action, str(merged.get("skill") or merged.get("ability") or "teste")),
+    )
+    merged["narration"] = clean_roll_text(merged.get("narration"), action[:140])
+    return merged
+
+
+def create_pending_roll(
+    session: Session,
+    adventure_id: int,
+    action: str,
+    decision: dict[str, Any],
+) -> PendingRoll:
+    pending = PendingRoll(
+        adventure_id=adventure_id,
+        action_text=action,
+        formula=str(decision["formula"]),
+        ability=str(decision.get("ability") or "Atributo"),
+        skill=decision.get("skill"),
+        dc=int(decision["dc"]),
+        reason=str(decision.get("reason") or "Resolver desfecho incerto."),
+        narration=str(decision.get("narration") or ""),
+    )
+    session.add(pending)
+    session.commit()
+    session.refresh(pending)
+    add_event(
+        session,
+        adventure_id,
+        "roll_required",
+        pending_roll_payload(pending),
+    )
+    return pending
+
+
+def perform_pending_roll(
+    session: Session,
+    adventure_id: int,
+    pending_roll_id: int,
+) -> DiceRoll:
+    pending = session.get(PendingRoll, pending_roll_id)
+    if not pending or pending.adventure_id != adventure_id:
+        raise LookupError("Rolagem pendente não encontrada nesta aventura.")
+    if pending.status != "pending":
+        raise ValueError("Este teste de dados já foi resolvido.")
+    result = roll_formula(pending.formula)
+    outcome = outcome_for(result.total, pending.dc)
+    roll = DiceRoll(
+        adventure_id=adventure_id,
+        pending_roll_id=pending.id,
+        formula=result.formula,
+        rolls_json=json.dumps(result.rolls),
+        modifier=result.modifier,
+        total=result.total,
+        dc=pending.dc,
+        outcome=outcome,
+        reason=pending.reason,
+    )
+    pending.status = "resolved"
+    pending.resolved_at = now_utc()
+    session.add(roll)
+    session.add(pending)
+    add_event(
+        session,
+        adventure_id,
+        "dice_rolled",
+        {
+            "pending_roll_id": pending.id,
+            "formula": result.formula,
+            "rolls": result.rolls,
+            "modifier": result.modifier,
+            "total": result.total,
+            "dc": pending.dc,
+            "outcome": outcome,
+            "reason": pending.reason,
+        },
+        commit=False,
+    )
+    session.commit()
+    session.refresh(roll)
+    return roll
+
+
+def use_adventure_item(
+    session: Session,
+    adventure_id: int,
+    character_id: int,
+    item_id: str,
+) -> dict[str, Any]:
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        raise LookupError("Aventura não encontrada.")
+
+    char = session.exec(
+        select(AdventureCharacter)
+        .where(AdventureCharacter.adventure_id == adventure_id)
+        .where(AdventureCharacter.id == character_id)
+    ).first()
+    if not char:
+        raise LookupError("Personagem não encontrado nesta aventura.")
+
+    inventory = normalize_inventory(char.inventory_json)
+    item_idx = next((idx for idx, item in enumerate(inventory) if item["id"] == item_id), -1)
+    if item_idx == -1:
+        raise LookupError("Item não encontrado no inventário.")
+
+    used_item = inventory.pop(item_idx)
+    char.inventory_json = json.dumps(inventory, ensure_ascii=False)
+
+    effect = used_item["effect"].lower()
+    healing = 0
+    if "hp" in effect or "cura" in effect:
+        digits = re.findall(r"\d+", effect)
+        if digits:
+            healing = int(digits[0])
+            char.hp = min(char.max_hp, char.hp + healing)
+
+    session.add(char)
+    message_text = f"{char.name} usou {used_item['name']}"
+    if healing > 0:
+        message_text += f" (recuperando {healing} HP)."
+    else:
+        message_text += "."
+    add_message(session, adventure_id, "System", message_text, commit=False)
+    add_event(
+        session,
+        adventure_id,
+        "item_used",
+        {
+            "character_id": char.id,
+            "character_name": char.name,
+            "item": used_item,
+            "healing_applied": healing,
+        },
+        commit=False,
+    )
+    session.commit()
+    session.refresh(char)
+    return {
+        "status": "success",
+        "used_item": used_item,
+        "healing_applied": healing,
+        "character": serialize_character(char),
+    }

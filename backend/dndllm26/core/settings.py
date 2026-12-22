@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     data_dir: Path = Path("data")
     upload_dir: Path = Path("data/uploads")
     lancedb_dir: Path = Path("data/lancedb")
-    ollama_host: str = "http://localhost:11434"
+    ollama_host: str = "http://127.0.0.1:11434"
     ollama_chat_model: str = "llama3.2"
     ollama_utility_model: str = ""
     ollama_embed_model: str = "nomic-embed-text"

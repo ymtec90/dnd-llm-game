@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
@@ -7,40 +8,50 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from dndllm26.core.settings import get_settings
-from dndllm26.db.models import Campaign, Hero, LoreDocument, PendingRoll, now_utc, GameSession, CharacterStatus, CampaignMessage
-from dndllm26.db.session import get_session
-from dndllm26.game.service import (
-    add_character,
-    add_event,
-    add_turn,
-    build_roll_resolution_prompt,
-    build_dm_prompt,
-    clone_hero_to_campaign,
-    generate_ai_companions,
-    create_pending_roll,
-    create_campaign,
-    decide_roll,
-    generate_campaign_intro,
-    get_characters,
-    get_pending_roll,
-    get_turns,
-    get_world_state,
-    list_campaigns,
-    perform_pending_roll,
-    seed_default_heroes,
-    set_campaign_lore,
-    trim_dm_text,
-    update_world_from_dm_response,
-    choices_from_state,
-    create_game_session,
-    delete_game_session,
-    add_session_message,
-    extract_status_updates,
+from dndllm26.db import session as db_session
+from dndllm26.db.models import (
+    Adventure,
+    AdventureCharacter,
+    AdventureLore,
+    Hero,
+    LoreDocument,
+    PendingRoll,
+    now_utc,
 )
-from dndllm26.llm.ollama_client import ollama_service
+from dndllm26.db.session import get_or_create_app_config, get_session, save_app_config
+from dndllm26.game.service import (
+    add_event,
+    add_message,
+    analyze_dm_turn,
+    build_dm_prompt_with_meta,
+    build_roll_resolution_prompt_with_meta,
+    choices_from_state,
+    create_adventure,
+    create_checkpoint,
+    create_pending_roll,
+    decide_roll,
+    delete_adventure,
+    get_adventure_detail,
+    get_adventure_lore_ids,
+    get_dm_system_prompt,
+    get_pending_roll,
+    list_adventures,
+    normalize_inventory,
+    pending_roll_payload,
+    perform_pending_roll,
+    rename_adventure,
+    seed_default_heroes,
+    serialize_adventure,
+    serialize_hero,
+    trim_dm_text,
+    use_adventure_item,
+)
+from dndllm26.llm.ollama_client import model_is_available, ollama_service
+from dndllm26.rag.lore_manager import get_scenario, get_scenarios
 from dndllm26.rag.store import rag_store
 
 router = APIRouter()
+MAX_STREAM_SAFETY_CHARS = 4000
 
 
 def sse_data(data: str, event: str | None = None) -> str:
@@ -53,15 +64,14 @@ def sse_data(data: str, event: str | None = None) -> str:
 
 
 def sse_json(event: str, payload: dict[str, Any]) -> str:
-    return sse_data(json.dumps(payload), event=event)
+    return sse_data(json.dumps(payload, ensure_ascii=False), event=event)
 
 
-def register_uploaded_pdfs(session: Session) -> list[LoreDocument]:
+def register_uploaded_files(session: Session) -> list[LoreDocument]:
     settings = get_settings()
     documents: list[LoreDocument] = []
-    allowed_patterns = ["*.pdf", "*.txt"]
-    paths = []
-    for pattern in allowed_patterns:
+    paths: list[Path] = []
+    for pattern in ("*.pdf", "*.txt"):
         paths.extend(settings.upload_dir.glob(pattern))
     for path in sorted(paths, key=lambda p: p.name):
         existing = session.exec(
@@ -79,17 +89,16 @@ def register_uploaded_pdfs(session: Session) -> list[LoreDocument]:
 
 
 async def index_lore_document(document_id: int) -> None:
-    from dndllm26.db.session import engine
-
     settings = get_settings()
-    with Session(engine) as job_session:
+    with Session(db_session.engine) as job_session:
         record = job_session.get(LoreDocument, document_id)
         if not record:
             return
-        path = settings.upload_dir / record.filename
+        safe_name = Path(record.filename).name
+        path = settings.upload_dir / safe_name
         if not path.exists():
             record.status = "error"
-            record.error = "Uploaded file is missing from disk."
+            record.error = "Arquivo enviado não encontrado no disco."
             job_session.add(record)
             job_session.commit()
             return
@@ -98,9 +107,15 @@ async def index_lore_document(document_id: int) -> None:
             record.error = None
             job_session.add(record)
             job_session.commit()
-            chunks = await rag_store.index_document(path, document_id)
-            record.status = "ready"
-            record.chunks = chunks
+            chunks, mode_status = await rag_store.index_document_with_mode(path, document_id)
+            if mode_status == "lexical_only":
+                record.status = "lexical_only"
+                record.chunks = chunks
+                record.error = "Modelo de embeddings indisponível; operando em busca textual local."
+            else:
+                record.status = "ready"
+                record.chunks = chunks
+                record.error = None
         except Exception as exc:
             record.status = "error"
             record.error = str(exc)
@@ -109,68 +124,25 @@ async def index_lore_document(document_id: int) -> None:
 
 
 def queue_lore_indexing(session: Session, background_tasks: BackgroundTasks) -> None:
-    for doc in register_uploaded_pdfs(session):
-        if doc.status in {"queued", "error"} and doc.chunks == 0:
+    for doc in register_uploaded_files(session):
+        if doc.id is None:
+            continue
+        if doc.status == "lexical_only" or (doc.status in {"queued", "error"} and doc.chunks == 0):
             background_tasks.add_task(index_lore_document, doc.id)
 
 
-class CampaignCreate(BaseModel):
-    title: str = "The Shattered Gate"
-    setting: str = "A frontier city built over sealed ruins."
-    tone: str = "dangerous heroic fantasy"
-    hero_ids: list[int] = Field(default_factory=list)
-    lore_document_ids: list[int] = Field(default_factory=list)
-    ai_companions_count: int = 0
-    ai_companions_classes: list[str] = Field(default_factory=list)
-
-
-class CharacterCreate(BaseModel):
-    name: str
-    ancestry: str = "Human"
-    character_class: str = "Fighter"
-    backstory: str = "An adventurer looking for a reason to risk everything."
-    inventory: list[str] = Field(default_factory=lambda: ["torch", "rations", "dagger"])
-    is_human: bool = True
-
-
-class HeroCreate(BaseModel):
-    name: str
-    ancestry: str = "Human"
-    character_class: str = "Fighter"
-    backstory: str = "An adventurer looking for a reason to risk everything."
-    inventory: list[str] = Field(default_factory=lambda: ["torch", "rations", "dagger"])
-    is_human: bool = True
-
-
-class HeroUpdate(BaseModel):
-    name: str | None = None
-    ancestry: str | None = None
-    character_class: str | None = None
-    backstory: str | None = None
-    inventory: list[str] | None = None
-    is_human: bool | None = None
-
-
-class PlayerAction(BaseModel):
-    content: str
-
-
-def pending_roll_payload(pending: PendingRoll) -> dict:
+def _app_config_payload(config: Any) -> dict[str, Any]:
     return {
-        "id": pending.id,
-        "campaign_id": pending.campaign_id,
-        "action_text": pending.action_text,
-        "formula": pending.formula,
-        "ability": pending.ability,
-        "skill": pending.skill,
-        "dc": pending.dc,
-        "reason": pending.reason,
-        "narration": pending.narration,
-        "status": pending.status,
+        "ollama_host": config.ollama_host,
+        "chat_model": config.chat_model,
+        "utility_model": config.utility_model,
+        "effective_utility_model": ollama_service.effective_utility_model,
+        "use_separate_utility_model": config.use_separate_utility_model,
+        "embed_model": config.embed_model,
     }
 
 
-def lore_payload(doc: LoreDocument) -> dict:
+def lore_payload(doc: LoreDocument) -> dict[str, Any]:
     return {
         "id": doc.id,
         "filename": doc.filename,
@@ -181,248 +153,291 @@ def lore_payload(doc: LoreDocument) -> dict:
     }
 
 
+class ModelConfigUpdate(BaseModel):
+    ollama_host: str | None = None
+    chat_model: str | None = None
+    utility_model: str | None = None
+    embed_model: str | None = None
+    use_separate_utility_model: bool | None = None
+
+
+class ModelPullRequest(BaseModel):
+    model: str
+
+
+class AdventureCreate(BaseModel):
+    scenario_id: str = "medieval"
+    title: str | None = None
+    setting: str | None = None
+    tone: str | None = None
+    hero_ids: list[int] = Field(default_factory=list)
+    lore_document_ids: list[int] = Field(default_factory=list)
+    quick_start: bool = False
+    ai_companions_count: int = Field(default=0, ge=0, le=3)
+    ai_companions_archetypes: list[str] = Field(default_factory=list)
+
+
+class AdventureUpdate(BaseModel):
+    title: str
+
+
+class CheckpointCreate(BaseModel):
+    title: str | None = None
+
+
+class HeroCreate(BaseModel):
+    name: str
+    ancestry: str = "Humano"
+    character_class: str = "Guerreiro"
+    backstory: str = "Um aventureiro em busca de um motivo para arriscar tudo."
+    inventory: list[Any] = Field(default_factory=lambda: ["Tocha", "Rações", "Adaga"])
+    is_human: bool = True
+    preferred_scenario_id: str | None = None
+
+
+class HeroUpdate(BaseModel):
+    name: str | None = None
+    ancestry: str | None = None
+    character_class: str | None = None
+    backstory: str | None = None
+    inventory: list[Any] | None = None
+    is_human: bool | None = None
+    preferred_scenario_id: str | None = None
+
+
+class PlayerAction(BaseModel):
+    content: str
+
+
+class ItemUsePayload(BaseModel):
+    character_id: int
+    item_id: str
+
+
 @router.get("/health")
-async def health() -> dict:
+async def health(session: Session = Depends(get_session)) -> dict[str, Any]:
+    config = get_or_create_app_config(session)
+    ollama_service.apply_config(config)
     try:
-        models = await ollama_service.list_models()
+        models_list = await ollama_service.list_models()
         ollama = "ok"
     except Exception as exc:
-        models = []
+        models_list = []
         ollama = f"error: {ollama_service.error_message(exc)}"
-    settings = get_settings()
+    chat_model_available = model_is_available(config.chat_model, models_list)
+    embed_model_available = model_is_available(config.embed_model, models_list)
+    rag_mode = "vector" if (ollama == "ok" and embed_model_available) else "lexical_fallback"
     return {
         "status": "ok",
         "ollama": ollama,
-        "ollama_host": settings.ollama_host,
-        "chat_model": settings.ollama_chat_model,
-        "utility_model": settings.ollama_utility_model or settings.ollama_chat_model,
-        "embed_model": settings.ollama_embed_model,
-        "models": models,
+        **_app_config_payload(config),
+        "models": models_list,
+        "chat_model_available": chat_model_available,
+        "embed_model_available": embed_model_available,
+        "rag_mode": rag_mode,
     }
 
 
 @router.get("/models")
-async def models() -> dict:
-    settings = get_settings()
-    return {
-        "models": await ollama_service.list_models(),
-        "chat_model": settings.ollama_chat_model,
-        "utility_model": settings.ollama_utility_model or settings.ollama_chat_model,
-        "embed_model": settings.ollama_embed_model,
-    }
-
-
-@router.post("/models/{model}/pull")
-async def pull_model(model: str, background_tasks: BackgroundTasks) -> dict:
-    background_tasks.add_task(ollama_service.pull_model, model)
-    return {"status": "queued", "model": model}
-
-
-@router.get("/campaigns")
-def campaigns(session: Session = Depends(get_session)) -> list[Campaign]:
-    return list_campaigns(session)
-
-
-@router.post("/campaigns")
-async def create(payload: CampaignCreate, session: Session = Depends(get_session)) -> dict:
-    campaign = create_campaign(session, payload.title, payload.setting, payload.tone)
-    for hero_id in payload.hero_ids:
-        hero = session.get(Hero, hero_id)
-        if hero:
-            clone_hero_to_campaign(session, campaign.id, hero)
-    if payload.ai_companions_count > 0:
-        await generate_ai_companions(session, campaign.id, payload.ai_companions_count, payload.ai_companions_classes)
-    set_campaign_lore(session, campaign.id, payload.lore_document_ids)
+async def models(session: Session = Depends(get_session)) -> dict[str, Any]:
+    config = get_or_create_app_config(session)
+    ollama_service.apply_config(config)
     try:
-        intro = await generate_campaign_intro(session, campaign.id)
-        if intro:
-            add_turn(session, campaign.id, "DM", intro)
-            state = await update_world_from_dm_response(session, campaign.id, intro)
-            add_event(
-                session,
-                campaign.id,
-                "campaign_intro_generated",
-                {
-                    "location": state.current_location,
-                    "objective": state.active_objective,
-                    "choices": choices_from_state(state),
-                },
-            )
+        detailed = await ollama_service.list_models_detailed()
+        ollama = "ok"
     except Exception as exc:
-        add_event(
-            session,
-            campaign.id,
-            "campaign_intro_failed",
-            {"error": ollama_service.error_message(exc)},
-        )
+        detailed = []
+        ollama = f"error: {ollama_service.error_message(exc)}"
+    model_names = [item["name"] for item in detailed if item.get("name")]
     return {
-        "id": campaign.id,
-        "title": campaign.title,
-        "setting": campaign.setting,
-        "tone": campaign.tone,
-        "created_at": campaign.created_at,
-        "updated_at": campaign.updated_at,
+        "ollama": ollama,
+        "models": model_names,
+        "models_detailed": detailed,
+        **_app_config_payload(config),
+        "chat_model_available": model_is_available(config.chat_model, model_names),
+        "embed_model_available": model_is_available(config.embed_model, model_names),
     }
 
 
-@router.get("/heroes")
-def heroes(session: Session = Depends(get_session)) -> list[Hero]:
-    seed_default_heroes(session)
-    return list(session.exec(select(Hero).order_by(Hero.updated_at.desc())).all())
-
-
-@router.post("/heroes")
-def create_hero(payload: HeroCreate, session: Session = Depends(get_session)) -> Hero:
-    hero = Hero(
-        name=payload.name,
-        ancestry=payload.ancestry,
-        character_class=payload.character_class,
-        backstory=payload.backstory,
-        inventory_json=json.dumps(payload.inventory),
-        is_human=payload.is_human,
-    )
-    session.add(hero)
-    session.commit()
-    session.refresh(hero)
-    return hero
-
-
-@router.patch("/heroes/{hero_id}")
-def update_hero(
-    hero_id: int,
-    payload: HeroUpdate,
+@router.put("/models/config")
+def update_models_config(
+    payload: ModelConfigUpdate,
     session: Session = Depends(get_session),
-) -> Hero:
-    hero = session.get(Hero, hero_id)
-    if not hero:
-        raise HTTPException(status_code=404, detail="Hero not found")
+) -> dict[str, Any]:
     updates = payload.model_dump(exclude_unset=True)
-    for key, value in updates.items():
-        if key == "inventory":
-            hero.inventory_json = json.dumps(value)
-        else:
-            setattr(hero, key, value)
-    hero.updated_at = now_utc()
-    session.add(hero)
-    session.commit()
-    session.refresh(hero)
-    return hero
+    if "ollama_host" in updates and updates["ollama_host"] is not None:
+        host = updates["ollama_host"].strip().rstrip("/")
+        if not (host.startswith("http://") or host.startswith("https://")):
+            raise HTTPException(
+                status_code=400,
+                detail="O endereço do Ollama deve começar com http:// ou https://.",
+            )
+        updates["ollama_host"] = host
+    if "chat_model" in updates and updates["chat_model"] is not None:
+        chat = updates["chat_model"].strip()
+        if not chat:
+            raise HTTPException(status_code=400, detail="O modelo de chat não pode ser vazio.")
+        updates["chat_model"] = chat
+    if "embed_model" in updates and updates["embed_model"] is not None:
+        embed = updates["embed_model"].strip()
+        if not embed:
+            raise HTTPException(status_code=400, detail="O modelo de embeddings não pode ser vazio.")
+        updates["embed_model"] = embed
+    if "utility_model" in updates and updates["utility_model"] is not None:
+        updates["utility_model"] = updates["utility_model"].strip()
+
+    config = save_app_config(session, updates)
+    ollama_service.apply_config(config)
+    return _app_config_payload(config)
 
 
-@router.delete("/heroes/{hero_id}")
-def delete_hero(hero_id: int, session: Session = Depends(get_session)) -> dict:
-    hero = session.get(Hero, hero_id)
-    if not hero:
-        raise HTTPException(status_code=404, detail="Hero not found")
-    session.delete(hero)
-    session.commit()
-    return {"status": "deleted", "id": hero_id}
-
-
-@router.get("/campaigns/{campaign_id}")
-def campaign_detail(campaign_id: int, session: Session = Depends(get_session)) -> dict:
-    campaign = session.get(Campaign, campaign_id)
-    if not campaign:
-        raise HTTPException(status_code=404, detail="Campaign not found")
-    pending = get_pending_roll(session, campaign_id)
-    world_state = get_world_state(session, campaign_id)
-    return {
-        "campaign": campaign,
-        "characters": get_characters(session, campaign_id),
-        "turns": get_turns(session, campaign_id),
-        "world_state": world_state,
-        "choices": choices_from_state(world_state),
-        "pending_roll": pending_roll_payload(pending) if pending else None,
-    }
-
-
-@router.post("/campaigns/{campaign_id}/characters")
-def campaign_character(
-    campaign_id: int,
-    payload: CharacterCreate,
+@router.post("/models/pull/stream")
+async def pull_model_stream_endpoint(
+    payload: ModelPullRequest,
     session: Session = Depends(get_session),
 ):
-    if not session.get(Campaign, campaign_id):
-        raise HTTPException(status_code=404, detail="Campaign not found")
-    return add_character(
-        session,
-        campaign_id,
-        payload.name,
-        payload.ancestry,
-        payload.character_class,
-        payload.backstory,
-        payload.inventory,
-        payload.is_human,
-    )
-
-
-@router.post("/characters")
-def character(payload: CharacterCreate, session: Session = Depends(get_session)):
-    raise HTTPException(
-        status_code=410,
-        detail="Use POST /api/campaigns/{campaign_id}/characters instead.",
-    )
-
-
-@router.post("/campaigns/{campaign_id}/turns/stream")
-async def stream_turn(
-    campaign_id: int,
-    payload: PlayerAction,
-    session: Session = Depends(get_session),
-):
-    add_turn(session, campaign_id, "Player", payload.content)
-    prompt = await build_dm_prompt(session, campaign_id, payload.content)
+    model = payload.model.strip()
+    if not model:
+        raise HTTPException(
+            status_code=400,
+            detail="Informe o nome do modelo do Ollama para download.",
+        )
+    config = get_or_create_app_config(session)
+    ollama_service.apply_config(config)
 
     async def event_stream():
-        parts: list[str] = []
         try:
-            async for token in ollama_service.stream_dm(prompt):
-                if sum(len(part) for part in parts) >= 1000:
-                    break
-                remaining = 1000 - sum(len(part) for part in parts)
-                token = token[:remaining]
-                parts.append(token)
-                yield sse_data(token)
+            async for progress in ollama_service.pull_model_stream(model):
+                yield sse_json("pull_progress", progress)
+            yield sse_json("done", {"status": "pulled", "model": model})
         except Exception as exc:
-            message = (
-                "\n\n[Local LLM error] "
-                f"{ollama_service.error_message(exc)}. "
-                "Check that Ollama is running and the configured chat model is pulled."
-            )
-            parts.append(message)
-            yield sse_data(message, event="error")
-        dm_text = trim_dm_text("".join(parts))
-        if dm_text:
-            from dndllm26.db.session import engine
-
-            with Session(engine) as write_session:
-                add_turn(write_session, campaign_id, "DM", dm_text)
-                await update_world_from_dm_response(write_session, campaign_id, dm_text)
-        yield sse_data("done", event="done")
+            yield sse_json("error", {"message": ollama_service.error_message(exc)})
+            yield sse_json("done", {"status": "error", "model": model})
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
-@router.post("/campaigns/{campaign_id}/actions/stream")
-async def stream_action(
-    campaign_id: int,
+@router.get("/scenarios")
+def list_scenarios() -> list[dict[str, Any]]:
+    return get_scenarios()
+
+
+@router.get("/scenarios/{scenario_id}")
+def scenario_detail(scenario_id: str) -> dict[str, Any]:
+    scenario = get_scenario(scenario_id)
+    if not scenario:
+        raise HTTPException(status_code=404, detail="Cenário não encontrado.")
+    return scenario
+
+
+@router.get("/adventures")
+def adventures_list(session: Session = Depends(get_session)) -> list[dict[str, Any]]:
+    return list_adventures(session)
+
+
+@router.post("/adventures")
+async def create_adventure_endpoint(
+    payload: AdventureCreate,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    adventure, rag_mode = await create_adventure(
+        session,
+        scenario_id=payload.scenario_id,
+        title=payload.title,
+        setting=payload.setting,
+        tone=payload.tone,
+        hero_ids=payload.hero_ids,
+        lore_document_ids=payload.lore_document_ids,
+        quick_start=payload.quick_start,
+        ai_companions_count=payload.ai_companions_count,
+        ai_companions_archetypes=payload.ai_companions_archetypes,
+    )
+    detail = get_adventure_detail(session, adventure.id)
+    if detail is None:
+        raise HTTPException(status_code=500, detail="Erro ao carregar aventura recém-criada.")
+    detail["rag_mode"] = rag_mode
+    return detail
+
+
+@router.get("/adventures/{adventure_id}")
+def adventure_detail(
+    adventure_id: int,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    detail = get_adventure_detail(session, adventure_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Aventura não encontrada.")
+    return detail
+
+
+@router.patch("/adventures/{adventure_id}")
+def update_adventure(
+    adventure_id: int,
+    payload: AdventureUpdate,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    try:
+        adventure = rename_adventure(session, adventure_id, payload.title)
+        return serialize_adventure(session, adventure)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/adventures/{adventure_id}")
+def remove_adventure(
+    adventure_id: int,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    try:
+        delete_adventure(session, adventure_id)
+        return {"status": "deleted", "id": adventure_id}
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/adventures/{adventure_id}/checkpoint")
+def checkpoint_adventure(
+    adventure_id: int,
+    payload: CheckpointCreate | None = None,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    try:
+        cloned = create_checkpoint(session, adventure_id, title=payload.title if payload else None)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    detail = get_adventure_detail(session, cloned.id)
+    if detail is None:
+        raise HTTPException(status_code=500, detail="Erro ao carregar checkpoint criado.")
+    return detail
+
+
+@router.post("/adventures/{adventure_id}/actions/stream")
+async def stream_adventure_action(
+    adventure_id: int,
     payload: PlayerAction,
     session: Session = Depends(get_session),
 ):
-    if not session.get(Campaign, campaign_id):
-        raise HTTPException(status_code=404, detail="Campaign not found")
-    if get_pending_roll(session, campaign_id):
-        raise HTTPException(status_code=409, detail="Resolve the pending dice roll first.")
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        raise HTTPException(status_code=404, detail="Aventura não encontrada.")
+    if get_pending_roll(session, adventure_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Resolva o teste de dados pendente antes de enviar outra ação.",
+        )
 
     action = payload.content.strip()
     if not action:
-        raise HTTPException(status_code=400, detail="Action cannot be empty.")
-    add_turn(session, campaign_id, "Player", action)
-    add_event(session, campaign_id, "player_action", {"content": action})
+        raise HTTPException(status_code=400, detail="A ação não pode estar vazia.")
 
-    decision = await decide_roll(session, campaign_id, action)
+    add_message(session, adventure_id, "Player", action)
+    add_event(session, adventure_id, "player_action", {"content": action})
+
+    decision = await decide_roll(session, adventure_id, action)
     if decision["requires_roll"]:
-        pending = create_pending_roll(session, campaign_id, action, decision)
+        pending = create_pending_roll(session, adventure_id, action, decision)
 
         async def roll_required_stream():
             if pending.narration:
@@ -432,36 +447,47 @@ async def stream_action(
 
         return StreamingResponse(roll_required_stream(), media_type="text/event-stream")
 
-    prompt = await build_dm_prompt(session, campaign_id, action)
+    has_lore_context = bool(adventure.scenario_id or get_adventure_lore_ids(session, adventure_id))
+    prompt, rag_mode = await build_dm_prompt_with_meta(session, adventure_id, action)
+    system_prompt = get_dm_system_prompt(session, adventure_id)
 
     async def event_stream():
         parts: list[str] = []
+        total_len = 0
         yield sse_json("phase", {"status": "dm_streaming"})
+        if rag_mode == "lexical_fallback" and has_lore_context:
+            yield sse_json(
+                "rag_notice",
+                {
+                    "mode": "lexical_fallback",
+                    "message": "Modelo de embeddings indisponível. Usando busca textual local no lore.",
+                },
+            )
         try:
-            async for token in ollama_service.stream_dm(prompt):
-                if sum(len(part) for part in parts) >= 1000:
+            async for token in ollama_service.stream_dm(prompt, system_prompt=system_prompt):
+                if total_len >= MAX_STREAM_SAFETY_CHARS:
                     break
-                remaining = 1000 - sum(len(part) for part in parts)
-                token = token[:remaining]
-                parts.append(token)
-                yield sse_json("narration_delta", {"content": token})
+                remaining = MAX_STREAM_SAFETY_CHARS - total_len
+                chunk = token[:remaining]
+                parts.append(chunk)
+                total_len += len(chunk)
+                yield sse_json("narration_delta", {"content": chunk})
         except Exception as exc:
             message = (
-                "[Local LLM error] "
-                f"{ollama_service.error_message(exc)}. "
-                "Check that Ollama is running and the configured chat model is pulled."
+                "[Erro no Ollama local] "
+                f"{ollama_service.error_message(exc)} "
+                "Verifique se o Ollama está em execução e se o modelo de chat configurado está disponível."
             )
             parts.append(message)
             yield sse_json("error", {"message": message})
+
         dm_text = trim_dm_text("".join(parts))
         if dm_text:
-            from dndllm26.db.session import engine
-
-            with Session(engine) as write_session:
-                add_turn(write_session, campaign_id, "DM", dm_text)
+            with Session(db_session.engine) as write_session:
+                add_message(write_session, adventure_id, "DM", dm_text)
                 yield sse_json("phase", {"status": "utility_analyzing"})
-                add_event(write_session, campaign_id, "dm_response", {"content": dm_text})
-                state = await update_world_from_dm_response(write_session, campaign_id, dm_text)
+                add_event(write_session, adventure_id, "dm_response", {"content": dm_text})
+                state, updates = await analyze_dm_turn(write_session, adventure_id, dm_text)
                 yield sse_json(
                     "choices_updated",
                     {
@@ -471,40 +497,57 @@ async def stream_action(
                         "summary": state.scene_summary,
                     },
                 )
+                if updates:
+                    yield sse_json("status_updates", {"updates": updates})
         yield sse_json("done", {"status": "complete"})
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
-@router.post("/campaigns/{campaign_id}/rolls/{pending_roll_id}/resolve/stream")
-async def resolve_roll_stream(
-    campaign_id: int,
+@router.post("/adventures/{adventure_id}/rolls/{pending_roll_id}/resolve/stream")
+async def resolve_adventure_roll_stream(
+    adventure_id: int,
     pending_roll_id: int,
     session: Session = Depends(get_session),
 ):
+    adventure = session.get(Adventure, adventure_id)
+    if not adventure:
+        raise HTTPException(status_code=404, detail="Aventura não encontrada.")
     pending = session.get(PendingRoll, pending_roll_id)
-    if not pending or pending.campaign_id != campaign_id:
-        raise HTTPException(status_code=404, detail="Pending roll not found")
+    if not pending or pending.adventure_id != adventure_id:
+        raise HTTPException(status_code=404, detail="Teste de dados pendente não encontrado.")
+
     try:
-        roll = perform_pending_roll(session, campaign_id, pending_roll_id)
+        roll = perform_pending_roll(session, adventure_id, pending_roll_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    add_turn(
-        session,
-        campaign_id,
-        "Roll",
-        (
-            f"{pending.ability}{f' ({pending.skill})' if pending.skill else ''}: "
-            f"{roll.formula} -> {roll.rolls_json}"
-            f"{f' + {roll.modifier}' if roll.modifier > 0 else ''}"
-            f" = {roll.total} vs DC {pending.dc}: {roll.outcome}"
-        ),
+    mod_text = (
+        f" + {roll.modifier}"
+        if roll.modifier > 0
+        else (f" - {abs(roll.modifier)}" if roll.modifier < 0 else "")
     )
-    prompt = await build_roll_resolution_prompt(session, campaign_id, pending, roll)
+    roll_text = (
+        f"{pending.ability}{f' ({pending.skill})' if pending.skill else ''}: "
+        f"{roll.formula} -> {roll.rolls_json}{mod_text} = {roll.total} "
+        f"vs CD {pending.dc}: {roll.outcome}"
+    )
+    add_message(session, adventure_id, "Roll", roll_text)
+
+    has_lore_context = bool(adventure.scenario_id or get_adventure_lore_ids(session, adventure_id))
+    prompt, rag_mode = await build_roll_resolution_prompt_with_meta(
+        session,
+        adventure_id,
+        pending,
+        roll,
+    )
+    system_prompt = get_dm_system_prompt(session, adventure_id)
 
     async def event_stream():
         parts: list[str] = []
+        total_len = 0
         yield sse_json(
             "roll_result",
             {
@@ -518,31 +561,39 @@ async def resolve_roll_stream(
                 "reason": roll.reason,
             },
         )
+        if rag_mode == "lexical_fallback" and has_lore_context:
+            yield sse_json(
+                "rag_notice",
+                {
+                    "mode": "lexical_fallback",
+                    "message": "Modelo de embeddings indisponível. Usando busca textual local no lore.",
+                },
+            )
         try:
-            async for token in ollama_service.stream_dm(prompt):
-                if sum(len(part) for part in parts) >= 1000:
+            async for token in ollama_service.stream_dm(prompt, system_prompt=system_prompt):
+                if total_len >= MAX_STREAM_SAFETY_CHARS:
                     break
-                remaining = 1000 - sum(len(part) for part in parts)
-                token = token[:remaining]
-                parts.append(token)
-                yield sse_json("narration_delta", {"content": token})
+                remaining = MAX_STREAM_SAFETY_CHARS - total_len
+                chunk = token[:remaining]
+                parts.append(chunk)
+                total_len += len(chunk)
+                yield sse_json("narration_delta", {"content": chunk})
         except Exception as exc:
             message = (
-                "[Local LLM error] "
-                f"{ollama_service.error_message(exc)}. "
-                "The dice result was stored, but the DM response failed."
+                "[Erro no Ollama local] "
+                f"{ollama_service.error_message(exc)} "
+                "O resultado do dado foi salvo, mas a resposta do Mestre falhou."
             )
             parts.append(message)
             yield sse_json("error", {"message": message})
+
         dm_text = trim_dm_text("".join(parts))
         if dm_text:
-            from dndllm26.db.session import engine
-
-            with Session(engine) as write_session:
-                add_turn(write_session, campaign_id, "DM", dm_text)
+            with Session(db_session.engine) as write_session:
+                add_message(write_session, adventure_id, "DM", dm_text)
                 yield sse_json("phase", {"status": "utility_analyzing"})
-                add_event(write_session, campaign_id, "dm_response", {"content": dm_text})
-                state = await update_world_from_dm_response(write_session, campaign_id, dm_text)
+                add_event(write_session, adventure_id, "dm_response", {"content": dm_text})
+                state, updates = await analyze_dm_turn(write_session, adventure_id, dm_text)
                 yield sse_json(
                     "choices_updated",
                     {
@@ -552,9 +603,97 @@ async def resolve_roll_stream(
                         "summary": state.scene_summary,
                     },
                 )
+                if updates:
+                    yield sse_json("status_updates", {"updates": updates})
         yield sse_json("done", {"status": "complete"})
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@router.post("/adventures/{adventure_id}/items/use")
+def use_item_endpoint(
+    adventure_id: int,
+    payload: ItemUsePayload,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    try:
+        return use_adventure_item(
+            session,
+            adventure_id,
+            payload.character_id,
+            payload.item_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/heroes")
+def heroes(session: Session = Depends(get_session)) -> list[dict[str, Any]]:
+    seed_default_heroes(session)
+    rows = session.exec(select(Hero).order_by(Hero.updated_at.desc())).all()
+    return [serialize_hero(hero) for hero in rows]
+
+
+@router.post("/heroes")
+def create_hero(payload: HeroCreate, session: Session = Depends(get_session)) -> dict[str, Any]:
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="O nome do herói não pode ser vazio.")
+    inventory = normalize_inventory(payload.inventory)
+    hero = Hero(
+        name=name,
+        ancestry=payload.ancestry.strip() or "Humano",
+        character_class=payload.character_class.strip() or "Guerreiro",
+        backstory=payload.backstory.strip()
+        or "Um aventureiro em busca de um motivo para arriscar tudo.",
+        inventory_json=json.dumps(inventory, ensure_ascii=False),
+        is_human=payload.is_human,
+        preferred_scenario_id=payload.preferred_scenario_id,
+    )
+    session.add(hero)
+    session.commit()
+    session.refresh(hero)
+    return serialize_hero(hero)
+
+
+@router.patch("/heroes/{hero_id}")
+def update_hero(
+    hero_id: int,
+    payload: HeroUpdate,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    hero = session.get(Hero, hero_id)
+    if not hero:
+        raise HTTPException(status_code=404, detail="Herói não encontrado.")
+    updates = payload.model_dump(exclude_unset=True)
+    for key, value in updates.items():
+        if key == "inventory":
+            hero.inventory_json = json.dumps(normalize_inventory(value), ensure_ascii=False)
+        elif isinstance(value, str):
+            setattr(hero, key, value.strip())
+        else:
+            setattr(hero, key, value)
+    hero.updated_at = now_utc()
+    session.add(hero)
+    session.commit()
+    session.refresh(hero)
+    return serialize_hero(hero)
+
+
+@router.delete("/heroes/{hero_id}")
+def delete_hero(hero_id: int, session: Session = Depends(get_session)) -> dict[str, Any]:
+    hero = session.get(Hero, hero_id)
+    if not hero:
+        raise HTTPException(status_code=404, detail="Herói não encontrado.")
+    linked_characters = session.exec(
+        select(AdventureCharacter).where(AdventureCharacter.hero_id == hero_id)
+    ).all()
+    for char in linked_characters:
+        char.hero_id = None
+        session.add(char)
+    session.delete(hero)
+    session.commit()
+    return {"status": "deleted", "id": hero_id}
 
 
 @router.post("/lore/upload")
@@ -563,13 +702,14 @@ async def upload_lore(
     file: UploadFile = File(...),
     session: Session = Depends(get_session),
 ) -> LoreDocument:
-    filename_lower = file.filename.lower()
-    if not (filename_lower.endswith(".pdf") or filename_lower.endswith(".txt")):
-        raise HTTPException(status_code=400, detail="Somente arquivos PDF e TXT são suportados")
+    safe_filename = Path(file.filename or "").name.strip()
+    filename_lower = safe_filename.lower()
+    if not safe_filename or not (filename_lower.endswith(".pdf") or filename_lower.endswith(".txt")):
+        raise HTTPException(status_code=400, detail="Somente arquivos PDF e TXT são suportados.")
     settings = get_settings()
-    path = settings.upload_dir / file.filename
+    path = settings.upload_dir / safe_filename
     path.write_bytes(await file.read())
-    doc = LoreDocument(filename=file.filename, status="queued")
+    doc = LoreDocument(filename=safe_filename, status="queued")
     session.add(doc)
     session.commit()
     session.refresh(doc)
@@ -591,332 +731,42 @@ def lore(
 def refresh_lore_index(
     background_tasks: BackgroundTasks,
     session: Session = Depends(get_session),
-) -> dict:
+) -> dict[str, Any]:
     queue_lore_indexing(session, background_tasks)
     docs = session.exec(select(LoreDocument).order_by(LoreDocument.created_at.desc())).all()
     queued = [
         doc.id
         for doc in docs
-        if doc.status in {"queued", "error"} and doc.chunks == 0 and doc.id is not None
+        if doc.id is not None
+        and (doc.status == "lexical_only" or (doc.status in {"queued", "error"} and doc.chunks == 0))
     ]
     return {"status": "queued", "queued": queued, "documents": [lore_payload(doc) for doc in docs]}
 
 
-from dndllm26.rag.lore_manager import get_lore_packs, ensure_lore_pack_indexed
-
-@router.get("/lore/packs")
-def list_lore_packs() -> list[dict]:
-    return get_lore_packs()
-
-
-class SessionCreate(BaseModel):
-    campaign_id: int
-    name: str
-    lore_pack: str | None = None
-
-
-@router.post("/sessions")
-async def create_session(payload: SessionCreate, session: Session = Depends(get_session)) -> dict:
-    try:
-        if payload.lore_pack:
-            await ensure_lore_pack_indexed(payload.lore_pack)
-        sess = create_game_session(session, payload.campaign_id, payload.name, payload.lore_pack)
-        return sess.model_dump()
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-
-
-@router.get("/sessions")
-def list_sessions(session: Session = Depends(get_session)) -> list[dict]:
-    sessions = session.exec(select(GameSession).order_by(GameSession.updated_at.desc())).all()
-    return [s.model_dump() for s in sessions]
-
-
-@router.get("/sessions/{session_id}")
-def session_detail(session_id: int, session: Session = Depends(get_session)) -> dict:
-    game_session = session.get(GameSession, session_id)
-    if not game_session:
-        raise HTTPException(status_code=404, detail="Session not found")
-    
-    campaign = session.get(Campaign, game_session.campaign_id)
-    characters = session.exec(
-        select(CharacterStatus).where(CharacterStatus.game_session_id == session_id)
-    ).all()
-    
-    messages = session.exec(
-        select(CampaignMessage).where(CampaignMessage.game_session_id == session_id).order_by(CampaignMessage.created_at)
-    ).all()
-    
-    turns = [
-        {
-            "id": msg.id,
-            "campaign_id": game_session.campaign_id,
-            "speaker": msg.speaker,
-            "content": msg.content,
-            "created_at": msg.created_at
-        }
-        for msg in messages
-    ]
-    
-    pending = get_pending_roll(session, game_session.campaign_id)
-    
-    return {
-        "session": game_session.model_dump(),
-        "campaign": campaign.model_dump() if campaign else None,
-        "characters": [c.model_dump() for c in characters],
-        "turns": turns,
-        "choices": choices_from_state(game_session),
-        "pending_roll": pending_roll_payload(pending) if pending else None
-    }
-
-
-@router.delete("/sessions/{session_id}")
-def remove_session(session_id: int, session: Session = Depends(get_session)) -> dict:
-    try:
-        delete_game_session(session, session_id)
-        return {"status": "deleted", "id": session_id}
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-
-
-@router.post("/sessions/{session_id}/actions/stream")
-async def stream_session_action(
-    session_id: int,
-    payload: PlayerAction,
+@router.delete("/lore/{document_id}")
+def delete_lore_document(
+    document_id: int,
     session: Session = Depends(get_session),
-):
-    game_session = session.get(GameSession, session_id)
-    if not game_session:
-        raise HTTPException(status_code=404, detail="Session not found")
-        
-    campaign_id = game_session.campaign_id
-    if get_pending_roll(session, campaign_id):
-        raise HTTPException(status_code=409, detail="Resolve the pending dice roll first.")
+) -> dict[str, Any]:
+    record = session.get(LoreDocument, document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Documento de lore não encontrado.")
 
-    action = payload.content.strip()
-    if not action:
-        raise HTTPException(status_code=400, detail="Action cannot be empty.")
-        
-    add_session_message(session, session_id, "Player", action)
-    add_event(session, campaign_id, "player_action", {"content": action, "session_id": session_id})
+    links = session.exec(
+        select(AdventureLore).where(AdventureLore.lore_document_id == document_id)
+    ).all()
+    for link in links:
+        session.delete(link)
 
-    decision = await decide_roll(session, campaign_id, action, game_session_id=session_id)
-    if decision["requires_roll"]:
-        pending = create_pending_roll(session, campaign_id, action, decision)
+    rag_store.delete_document_chunks(document_id)
 
-        async def roll_required_stream():
-            if pending.narration:
-                yield sse_json("narration", {"content": pending.narration})
-            yield sse_json("roll_required", pending_roll_payload(pending))
-            yield sse_json("done", {"status": "roll_required"})
+    settings = get_settings()
+    upload_root = settings.upload_dir.resolve()
+    safe_name = Path(record.filename).name
+    target_path = (upload_root / safe_name).resolve()
+    if target_path.is_relative_to(upload_root) and target_path.exists():
+        target_path.unlink()
 
-        return StreamingResponse(roll_required_stream(), media_type="text/event-stream")
-
-    prompt = await build_dm_prompt(session, campaign_id, action, game_session_id=session_id)
-
-    async def event_stream():
-        parts: list[str] = []
-        yield sse_json("phase", {"status": "dm_streaming"})
-        try:
-            async for token in ollama_service.stream_dm(prompt):
-                if sum(len(part) for part in parts) >= 1000:
-                    break
-                remaining = 1000 - sum(len(part) for part in parts)
-                token = token[:remaining]
-                parts.append(token)
-                yield sse_json("narration_delta", {"content": token})
-        except Exception as exc:
-            message = (
-                "[Local LLM error] "
-                f"{ollama_service.error_message(exc)}. "
-                "Check that Ollama is running and the configured chat model is pulled."
-            )
-            parts.append(message)
-            yield sse_json("error", {"message": message})
-            
-        dm_text = trim_dm_text("".join(parts))
-        if dm_text:
-            from dndllm26.db.session import engine
-            with Session(engine) as write_session:
-                add_session_message(write_session, session_id, "DM", dm_text)
-                yield sse_json("phase", {"status": "utility_analyzing"})
-                add_event(write_session, campaign_id, "dm_response", {"content": dm_text, "session_id": session_id})
-                state = await update_world_from_dm_response(write_session, campaign_id, dm_text, game_session_id=session_id)
-                yield sse_json(
-                    "choices_updated",
-                    {
-                        "choices": choices_from_state(state),
-                        "location": state.current_location,
-                        "objective": state.active_objective,
-                        "summary": state.scene_summary,
-                    },
-                )
-                try:
-                    updates = await extract_status_updates(write_session, campaign_id, dm_text, game_session_id=session_id)
-                    if updates:
-                        yield sse_json("status_updates", {"updates": updates})
-                except Exception as exc:
-                    print("Status updates extraction failed:", exc)
-        yield sse_json("done", {"status": "complete"})
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
-
-
-@router.post("/sessions/{session_id}/rolls/{pending_roll_id}/resolve/stream")
-async def resolve_session_roll_stream(
-    session_id: int,
-    pending_roll_id: int,
-    session: Session = Depends(get_session),
-):
-    game_session = session.get(GameSession, session_id)
-    if not game_session:
-        raise HTTPException(status_code=404, detail="Session not found")
-        
-    campaign_id = game_session.campaign_id
-    pending = session.get(PendingRoll, pending_roll_id)
-    if not pending or pending.campaign_id != campaign_id:
-        raise HTTPException(status_code=404, detail="Pending roll not found")
-        
-    try:
-        roll = perform_pending_roll(session, campaign_id, pending_roll_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    roll_text = (
-        f"{pending.ability}{f' ({pending.skill})' if pending.skill else ''}: "
-        f"{roll.formula} -> {roll.rolls_json}"
-        f"{f' + {roll.modifier}' if roll.modifier > 0 else ''}"
-        f" = {roll.total} vs DC {pending.dc}: {roll.outcome}"
-    )
-    add_session_message(session, session_id, "Roll", roll_text)
-
-    prompt = await build_roll_resolution_prompt(session, campaign_id, pending, roll, game_session_id=session_id)
-
-    async def event_stream():
-        parts: list[str] = []
-        yield sse_json(
-            "roll_result",
-            {
-                "pending_roll_id": pending.id,
-                "formula": roll.formula,
-                "rolls": json.loads(roll.rolls_json),
-                "modifier": roll.modifier,
-                "total": roll.total,
-                "dc": roll.dc,
-                "outcome": roll.outcome,
-                "reason": roll.reason,
-            },
-        )
-        try:
-            async for token in ollama_service.stream_dm(prompt):
-                if sum(len(part) for part in parts) >= 1000:
-                    break
-                remaining = 1000 - sum(len(part) for part in parts)
-                token = token[:remaining]
-                parts.append(token)
-                yield sse_json("narration_delta", {"content": token})
-        except Exception as exc:
-            message = (
-                "[Local LLM error] "
-                f"{ollama_service.error_message(exc)}. "
-                "The dice result was stored, but the DM response failed."
-            )
-            parts.append(message)
-            yield sse_json("error", {"message": message})
-            
-        dm_text = trim_dm_text("".join(parts))
-        if dm_text:
-            from dndllm26.db.session import engine
-            with Session(engine) as write_session:
-                add_session_message(write_session, session_id, "DM", dm_text)
-                yield sse_json("phase", {"status": "utility_analyzing"})
-                add_event(write_session, campaign_id, "dm_response", {"content": dm_text, "session_id": session_id})
-                state = await update_world_from_dm_response(write_session, campaign_id, dm_text, game_session_id=session_id)
-                yield sse_json(
-                    "choices_updated",
-                    {
-                        "choices": choices_from_state(state),
-                        "location": state.current_location,
-                        "objective": state.active_objective,
-                        "summary": state.scene_summary,
-                    },
-                )
-                try:
-                    updates = await extract_status_updates(write_session, campaign_id, dm_text, game_session_id=session_id)
-                    if updates:
-                        yield sse_json("status_updates", {"updates": updates})
-                except Exception as exc:
-                    print("Status updates extraction failed:", exc)
-        yield sse_json("done", {"status": "complete"})
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
-
-
-class ItemUsePayload(BaseModel):
-    character_id: int
-    item_id: str
-
-
-@router.post("/sessions/{session_id}/items/use")
-def use_session_item(
-    session_id: int,
-    payload: ItemUsePayload,
-    session: Session = Depends(get_session)
-) -> dict:
-    game_session = session.get(GameSession, session_id)
-    if not game_session:
-        raise HTTPException(status_code=404, detail="Session not found")
-        
-    char_status = session.exec(
-        select(CharacterStatus)
-        .where(CharacterStatus.game_session_id == session_id)
-        .where(CharacterStatus.character_id == payload.character_id)
-    ).first()
-    
-    if not char_status:
-        raise HTTPException(status_code=404, detail="Character not found in this session")
-        
-    try:
-        inventory = json.loads(char_status.inventory)
-        if not isinstance(inventory, list):
-            inventory = []
-    except:
-        inventory = []
-        
-    item_idx = -1
-    for idx, item in enumerate(inventory):
-        if item.get("id") == payload.item_id:
-            item_idx = idx
-            break
-            
-    if item_idx == -1:
-        raise HTTPException(status_code=404, detail="Item not found in inventory")
-        
-    used_item = inventory.pop(item_idx)
-    char_status.inventory = json.dumps(inventory)
-    
-    effect = used_item.get("effect", "").lower()
-    healing = 0
-    import re
-    if "hp" in effect or "cura" in effect:
-        digits = re.findall(r"\d+", effect)
-        if digits:
-            healing = int(digits[0])
-            char_status.hp = min(char_status.max_hp, char_status.hp + healing)
-            
-    session.add(char_status)
-    
-    message_text = f"O jogador usou {used_item.get('name')}"
-    if healing > 0:
-        message_text += f" (curando {healing} HP)"
-        
-    add_session_message(session, session_id, "System", message_text)
+    session.delete(record)
     session.commit()
-    session.refresh(char_status)
-    
-    return {
-        "status": "success",
-        "used_item": used_item,
-        "healing_applied": healing,
-        "character": char_status.model_dump()
-    }
+    return {"status": "deleted", "id": document_id}

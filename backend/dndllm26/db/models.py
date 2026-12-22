@@ -8,43 +8,108 @@ def now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class Campaign(SQLModel, table=True):
+class AppConfig(SQLModel, table=True):
+    id: Optional[int] = Field(default=1, primary_key=True)
+    ollama_host: str = "http://127.0.0.1:11434"
+    chat_model: str = "llama3.2"
+    utility_model: str = ""
+    embed_model: str = "nomic-embed-text"
+    use_separate_utility_model: bool = False
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class Hero(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
-    title: str
-    setting: str = "A dangerous frontier realm full of ruins, factions, and secrets."
-    tone: str = "heroic fantasy"
+    name: str
+    ancestry: str = "Humano"
+    character_class: str = "Guerreiro"
+    backstory: str = "Um aventureiro em busca de um motivo para arriscar tudo."
+    inventory_json: str = "[]"
+    is_human: bool = True
+    preferred_scenario_id: Optional[str] = Field(default=None, index=True)
     created_at: datetime = Field(default_factory=now_utc)
     updated_at: datetime = Field(default_factory=now_utc)
 
 
-class Character(SQLModel, table=True):
+class Adventure(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
-    campaign_id: int = Field(index=True, foreign_key="campaign.id")
+    title: str
+    scenario_id: str = Field(default="medieval", index=True)
+    setting: str = "Uma região de fronteira marcada por ruínas, facções e segredos."
+    tone: str = "fantasia heroica tensa"
+    currency_label: str = "PO"
+    current_location: str = "Abertura da aventura"
+    active_objective: str = "Estabelecer a primeira cena."
+    scene_summary: str = ""
+    choices_json: str = "[]"
+    parent_adventure_id: Optional[int] = Field(
+        default=None,
+        index=True,
+        foreign_key="adventure.id",
+    )
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class AdventureCharacter(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    adventure_id: int = Field(index=True, foreign_key="adventure.id")
+    hero_id: Optional[int] = Field(default=None, index=True, foreign_key="hero.id")
     name: str
     ancestry: str
     character_class: str
     backstory: str
     inventory_json: str = "[]"
     is_human: bool = False
+    hp: int = 10
+    max_hp: int = 10
+    level: int = 1
+    xp: int = 0
+    currency: int = 15
 
 
-class Hero(SQLModel, table=True):
+class AdventureMessage(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
-    name: str
-    ancestry: str = "Human"
-    character_class: str = "Fighter"
-    backstory: str = "An adventurer looking for a reason to risk everything."
-    inventory_json: str = "[]"
-    is_human: bool = False
-    created_at: datetime = Field(default_factory=now_utc)
-    updated_at: datetime = Field(default_factory=now_utc)
-
-
-class Turn(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    campaign_id: int = Field(index=True, foreign_key="campaign.id")
+    adventure_id: int = Field(index=True, foreign_key="adventure.id")
     speaker: str
     content: str
+    created_at: datetime = Field(default_factory=now_utc)
+
+
+class PendingRoll(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    adventure_id: int = Field(index=True, foreign_key="adventure.id")
+    action_text: str
+    formula: str = "1d20"
+    ability: str = "Atributo"
+    skill: Optional[str] = None
+    dc: int = 10
+    reason: str
+    narration: str = ""
+    status: str = Field(default="pending", index=True)
+    created_at: datetime = Field(default_factory=now_utc)
+    resolved_at: Optional[datetime] = None
+
+
+class DiceRoll(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    adventure_id: int = Field(index=True, foreign_key="adventure.id")
+    pending_roll_id: Optional[int] = Field(default=None, index=True, foreign_key="pendingroll.id")
+    formula: str
+    rolls_json: str
+    modifier: int = 0
+    total: int
+    dc: Optional[int] = None
+    outcome: str = "rolado"
+    reason: str = ""
+    created_at: datetime = Field(default_factory=now_utc)
+
+
+class AdventureEvent(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    adventure_id: int = Field(index=True, foreign_key="adventure.id")
+    event_type: str = Field(index=True)
+    payload_json: str = "{}"
     created_at: datetime = Field(default_factory=now_utc)
 
 
@@ -54,95 +119,10 @@ class LoreDocument(SQLModel, table=True):
     status: str = "queued"
     chunks: int = 0
     created_at: datetime = Field(default_factory=now_utc)
-    error: str | None = None
+    error: Optional[str] = None
 
 
-class CampaignLore(SQLModel, table=True):
+class AdventureLore(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
-    campaign_id: int = Field(index=True, foreign_key="campaign.id")
+    adventure_id: int = Field(index=True, foreign_key="adventure.id")
     lore_document_id: int = Field(index=True, foreign_key="loredocument.id")
-
-
-class GameEvent(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    campaign_id: int = Field(index=True, foreign_key="campaign.id")
-    event_type: str = Field(index=True)
-    payload_json: str = "{}"
-    created_at: datetime = Field(default_factory=now_utc)
-
-
-class PendingRoll(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    campaign_id: int = Field(index=True, foreign_key="campaign.id")
-    action_text: str
-    formula: str = "1d20"
-    ability: str = "Ability"
-    skill: str | None = None
-    dc: int = 10
-    reason: str
-    narration: str = ""
-    status: str = Field(default="pending", index=True)
-    created_at: datetime = Field(default_factory=now_utc)
-    resolved_at: datetime | None = None
-
-
-class DiceRoll(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    campaign_id: int = Field(index=True, foreign_key="campaign.id")
-    pending_roll_id: int | None = Field(default=None, index=True, foreign_key="pendingroll.id")
-    formula: str
-    rolls_json: str
-    modifier: int = 0
-    total: int
-    dc: int | None = None
-    outcome: str = "rolled"
-    reason: str = ""
-    created_at: datetime = Field(default_factory=now_utc)
-
-
-class WorldState(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    campaign_id: int = Field(index=True, foreign_key="campaign.id", unique=True)
-    current_location: str = "Unknown"
-    active_objective: str = "Find an adventure."
-    scene_summary: str = ""
-    choices_json: str = "[]"
-    updated_at: datetime = Field(default_factory=now_utc)
-
-
-class GameSession(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    campaign_id: int = Field(index=True, foreign_key="campaign.id")
-    name: str
-    lore_pack: Optional[str] = None
-    current_location: str = "Abertura da campanha"
-    active_objective: str = "Estabelecer a primeira cena."
-    scene_summary: str = ""
-    choices_json: str = "[]"
-    created_at: datetime = Field(default_factory=now_utc)
-    updated_at: datetime = Field(default_factory=now_utc)
-
-
-class CharacterStatus(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    game_session_id: int = Field(index=True, foreign_key="gamesession.id")
-    character_id: int = Field(index=True, foreign_key="character.id")
-    name: str
-    ancestry: str
-    character_class: str
-    backstory: str
-    inventory: str = "[]"
-    is_human: bool = False
-    hp: int = 10
-    max_hp: int = 10
-    level: int = 1
-    xp: int = 0
-    gold: int = 0
-
-
-class CampaignMessage(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    game_session_id: int = Field(index=True, foreign_key="gamesession.id")
-    speaker: str
-    content: str
-    created_at: datetime = Field(default_factory=now_utc)
