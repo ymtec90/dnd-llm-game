@@ -1,60 +1,68 @@
-import { expect, test, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
-import { PartyStatusPanel } from "./App";
+import { afterEach, expect, test, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { PartyStatusTab } from "./components/play/PartyStatusTab";
+import type { AdventureCharacter } from "./types/game";
 
-test("renders PartyStatusPanel with session stats and interactive inventory", () => {
+afterEach(cleanup);
+
+test("renders PartyStatusTab with themed currency, HP/XP bars, and consumable use button", () => {
   const onUseItem = vi.fn();
-  const mockCharacters = [
+  const mockCharacters: AdventureCharacter[] = [
     {
       id: 201,
-      campaign_id: 20,
-      name: "Roderick",
-      ancestry: "Humano",
-      character_class: "Guerreiro",
-      backstory: "Um bravo cavaleiro",
+      adventure_id: 5,
+      hero_id: 1,
+      name: "Kira Vale",
+      ancestry: "Humana",
+      character_class: "Netrunner",
+      backstory: "Invasora do Subnível Zero",
       inventory_json: "[]",
       is_human: true,
       hp: 8,
       max_hp: 12,
       level: 2,
       xp: 50,
-      gold: 150,
-      inventory: JSON.stringify([
-        { id: "pot1", name: "Poção de Cura", type: "consumable", effect: "restaura 5 HP" },
-        { id: "swd1", name: "Espada de Aço", type: "weapon", effect: "dano de 1d8" }
-      ])
+      currency: 150,
+      inventory: [
+        {
+          id: "stim1",
+          name: "Estimulante Bio-Sintético",
+          type: "consumable",
+          effect: "Cura 6 HP"
+        },
+        {
+          id: "gun1",
+          name: "Pistola de Pulso Compacta",
+          type: "weapon",
+          effect: "Arma leve (1d6)"
+        }
+      ]
     }
   ];
 
   render(
-    <PartyStatusPanel
+    <PartyStatusTab
       characters={mockCharacters}
-      activeSessionId={5}
+      currencyLabel="Créditos (₡)"
       onUseItem={onUseItem}
     />
   );
 
-  // Check name and basic details
-  expect(screen.getByText("Roderick")).toBeTruthy();
-  expect(screen.getByText("Humano Guerreiro")).toBeTruthy();
+  expect(screen.getByText("Kira Vale")).toBeTruthy();
+  expect(screen.getByText("Humana Netrunner")).toBeTruthy();
+  expect(screen.getByText("8/12")).toBeTruthy();
+  expect(screen.getByText("Nível 2")).toBeTruthy();
+  expect(screen.getByText("50/200 XP")).toBeTruthy();
+  expect(screen.getByText("150 Créditos (₡)")).toBeTruthy();
 
-  // Check session stats
-  expect(screen.getByText("8/12")).toBeTruthy(); // HP text
-  expect(screen.getByText("Nível 2")).toBeTruthy(); // Level
-  expect(screen.getByText("50/200 XP")).toBeTruthy(); // XP info
-  expect(screen.getByText("150 PO")).toBeTruthy(); // Gold
+  expect(screen.getByText("Estimulante Bio-Sintético")).toBeTruthy();
+  expect(screen.getByText("Consumível · Cura 6 HP")).toBeTruthy();
+  expect(screen.getByText("Pistola de Pulso Compacta")).toBeTruthy();
+  expect(screen.getByText("Arma · Arma leve (1d6)")).toBeTruthy();
 
-  // Check inventory items are displayed
-  expect(screen.getByText("Poção de Cura")).toBeTruthy();
-  expect(screen.getByText("restaura 5 HP")).toBeTruthy();
-  expect(screen.getByText("Espada de Aço")).toBeTruthy();
-  expect(screen.getByText("dano de 1d8")).toBeTruthy();
-
-  // Check that "Usar" button is rendered only for consumable items
   const useButtons = screen.getAllByRole("button", { name: "Usar" });
-  expect(useButtons.length).toBe(1); // Only potion is consumable
+  expect(useButtons.length).toBe(1);
 
-  // Trigger click on use button
   fireEvent.click(useButtons[0]);
-  expect(onUseItem).toHaveBeenCalledWith(201, "pot1", "Poção de Cura");
+  expect(onUseItem).toHaveBeenCalledWith(201, "stim1", "Estimulante Bio-Sintético");
 });

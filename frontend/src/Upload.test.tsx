@@ -1,51 +1,57 @@
-import { expect, test, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
-import { LorePanel } from "./App";
+import { afterEach, expect, test, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { LorePanel } from "./components/library/LorePanel";
 import { TRANSLATIONS } from "./lib/i18n";
 
-test("renders LorePanel with correct upload texts and file inputs", () => {
-  const onRefreshLoreIndex = vi.fn();
-  const onUploadLore = vi.fn();
+afterEach(cleanup);
+
+test("renders LorePanel with PT-BR status badges and delete button", () => {
+  const onDeleteLore = vi.fn();
   const mockLore = [
-    { id: 1, filename: "aventura1.txt", status: "ready", chunks: 5, created_at: "" },
-    { id: 2, filename: "aventura2.pdf", status: "indexing", chunks: 0, created_at: "" }
+    { id: 1, filename: "aventura1.txt", status: "ready", chunks: 5 },
+    { id: 2, filename: "aventura2.pdf", status: "indexing", chunks: 0 },
+    { id: 3, filename: "notas.txt", status: "lexical_only", chunks: 3 },
+    { id: 4, filename: "quebrado.pdf", status: "error", chunks: 0, error: "Falha ao ler PDF." }
   ];
 
   render(
     <LorePanel
       lore={mockLore}
-      onRefreshLoreIndex={onRefreshLoreIndex}
-      onUploadLore={onUploadLore}
+      onUploadLore={vi.fn()}
+      onRefreshLoreIndex={vi.fn()}
+      onDeleteLore={onDeleteLore}
     />
   );
 
-  // Check upload label is rendered
   expect(screen.getByText(TRANSLATIONS.uploadLore)).toBeTruthy();
+  expect(screen.getByText("pronto · 5 trechos")).toBeTruthy();
+  expect(screen.getByText("indexando · 0 trechos")).toBeTruthy();
+  expect(screen.getByText("somente lexical · 3 trechos")).toBeTruthy();
+  expect(screen.getByText("erro · 0 trechos")).toBeTruthy();
+  expect(screen.queryByText(/ready ·/i)).toBeNull();
+  expect(screen.queryByText(/indexing ·/i)).toBeNull();
 
-  // Check files are listed
-  expect(screen.getByText("aventura1.txt")).toBeTruthy();
-  expect(screen.getByText("ready · 5 chunks")).toBeTruthy();
-  expect(screen.getByText("aventura2.pdf")).toBeTruthy();
-  expect(screen.getByText("indexing · 0 chunks")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Excluir aventura1.txt" }));
+  expect(onDeleteLore).toHaveBeenCalledWith(1);
 });
 
 test("triggers onUploadLore when a file is selected", () => {
-  const onRefreshLoreIndex = vi.fn();
   const onUploadLore = vi.fn();
 
   render(
     <LorePanel
       lore={[]}
-      onRefreshLoreIndex={onRefreshLoreIndex}
       onUploadLore={onUploadLore}
+      onRefreshLoreIndex={vi.fn()}
     />
   );
 
-  // Use selector to find input because of label wrapper
-  const fileInput = screen.getByText(TRANSLATIONS.uploadLore).parentElement?.querySelector("input[type='file']");
+  const fileInput = screen
+    .getByText(TRANSLATIONS.uploadLore)
+    .parentElement?.querySelector("input[type='file']");
   expect(fileInput).toBeTruthy();
   if (fileInput) {
-    const file = new File(["dummy content"], "my_adventure.txt", { type: "text/plain" });
+    const file = new File(["conteúdo"], "my_adventure.txt", { type: "text/plain" });
     fireEvent.change(fileInput, { target: { files: [file] } });
     expect(onUploadLore).toHaveBeenCalledWith(file);
   }
@@ -53,18 +59,15 @@ test("triggers onUploadLore when a file is selected", () => {
 
 test("triggers onRefreshLoreIndex when refresh button is clicked", () => {
   const onRefreshLoreIndex = vi.fn();
-  const onUploadLore = vi.fn();
 
   render(
     <LorePanel
       lore={[]}
+      onUploadLore={vi.fn()}
       onRefreshLoreIndex={onRefreshLoreIndex}
-      onUploadLore={onUploadLore}
     />
   );
 
-  const refreshButton = screen.getByTitle("Atualizar índice");
-  fireEvent.click(refreshButton);
-
+  fireEvent.click(screen.getByTitle("Atualizar índice"));
   expect(onRefreshLoreIndex).toHaveBeenCalled();
 });

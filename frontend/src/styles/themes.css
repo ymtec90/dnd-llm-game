@@ -1,0 +1,110 @@
+:root,
+[data-theme="medieval"] {
+  --bg-canvas: #14100d;
+  --bg-surface: #1e1813;
+  --bg-elevated: #282019;
+  --border: rgba(215, 166, 77, 0.22);
+  --border-strong: rgba(215, 166, 77, 0.45);
+  --text-primary: #f3e6cc;
+  --text-muted: #b8a586;
+  --accent: #d7a64d;
+  --accent-soft: rgba(215, 166, 77, 0.16);
+  --accent-alt: #a16207;
+  --accent-contrast: #16110d;
+  --danger: #dc5b5b;
+  --success: #5fb878;
+  --warning: #e5a93c;
+  --font-display: "Georgia", "Times New Roman", serif;
+  --font-body: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --hero-glow: radial-gradient(circle at 18% 0%, rgba(215, 166, 77, 0.22), transparent 55%),
+    radial-gradient(circle at 90% 10%, rgba(161, 98, 7, 0.14), transparent 50%);
+}
+
+[data-theme="cyberpunk"] {
+  --bg-canvas: #070a12;
+  --bg-surface: #0f1626;
+  --bg-elevated: #172138;
+  --border: rgba(34, 211, 238, 0.24);
+  --border-strong: rgba(232, 121, 249, 0.5);
+  --text-primary: #e6f7ff;
+  --text-muted: #8ea5c4;
+  --accent: #22d3ee;
+  --accent-soft: rgba(34, 211, 238, 0.14);
+  --accent-alt: #e879f9;
+  --accent-contrast: #061019;
+  --danger: #fb7185;
+  --success: #34d399;
+  --warning: #facc15;
+  --font-display: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+  --font-body: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --hero-glow: radial-gradient(circle at 15% 0%, rgba(34, 211, 238, 0.22), transparent 55%),
+    radial-gradient(circle at 88% 8%, rgba(232, 121, 249, 0.18), transparent 48%);
+}
+
+[data-theme="grimdark_fantasy"] {
+  --bg-canvas: #0f0d0e;
+  --bg-surface: #181416;
+  --bg-elevated: #231d20;
+  --border: rgba(185, 28, 28, 0.28);
+  --border-strong: rgba(185, 28, 28, 0.56);
+  --text-primary: #e7e2e4;
+  --text-muted: #a1999e;
+  --accent: #dc2626;
+  --accent-soft: rgba(185, 28, 28, 0.2);
+  --accent-alt: #71717a;
+  --accent-contrast: #faf5f5;
+  --danger: #ef4444;
+  --success: #6b9e78;
+  --warning: #d97706;
+  --font-display: "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  --font-body: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --hero-glow: radial-gradient(circle at 15% 0%, rgba(185, 28, 28, 0.24), transparent 55%),
+    radial-gradient(circle at 85% 15%, rgba(113, 113, 122, 0.14), transparent 50%);
+}
+
+[data-theme="grimdark_scifi"] {
+  --bg-canvas: #0c1113;
+  --bg-surface: #131b1f;
+  --bg-elevated: #1c272c;
+  --border: rgba(74, 222, 128, 0.22);
+  --border-strong: rgba(74, 222, 128, 0.48);
+  --text-primary: #e2eee7;
+  --text-muted: #94a3b8;
+  --accent: #4ade80;
+  --accent-soft: rgba(74, 222, 128, 0.14);
+  --accent-alt: #f59e0b;
+  --accent-contrast: #08140d;
+  --danger: #f87171;
+  --success: #4ade80;
+  --warning: #fbbf24;
+  --font-display: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-body: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --hero-glow: radial-gradient(circle at 15% 0%, rgba(74, 222, 128, 0.18), transparent 55%),
+    radial-gradient(circle at 85% 15%, rgba(148, 163, 184, 0.12), transparent 50%);
+}
+
+[data-theme="historico_brasil"] {
+  --bg-canvas: #151412;
+  --bg-surface: #1f1d19;
+  --bg-elevated: #2a2721;
+  --border: rgba(212, 175, 55, 0.24);
+  --border-strong: rgba(59, 130, 246, 0.46);
+  --text-primary: #f4eedc;
+  --text-muted: #b5ab94;
+  --accent: #d4af37;
+  --accent-soft: rgba(212, 175, 55, 0.16);
+  --accent-alt: #3b82f6;
+  --accent-contrast: #17140d;
+  --danger: #e05d5d;
+  --success: #5ea97b;
+  --warning: #e5b343;
+  --font-display: "Georgia", "Times New Roman", serif;
+  --font-body: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --hero-glow: radial-gradient(circle at 15% 0%, rgba(212, 175, 55, 0.2), transparent 55%),
+    radial-gradient(circle at 88% 12%, rgba(59, 130, 246, 0.16), transparent 50%);
+}

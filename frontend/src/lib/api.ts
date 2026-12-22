@@ -1,307 +1,295 @@
-export const API_BASE = import.meta.env.VITE_API_BASE ?? "http://127.0.0.1:8765/api";
+import type {
+  AdventureCreatePayload,
+  AdventureDetail,
+  AdventureSummary,
+  HealthResponse,
+  Hero,
+  HeroCreatePayload,
+  HeroUpdatePayload,
+  ItemUseResponse,
+  LoreDocument,
+  ModelsResponse,
+  OllamaConfig,
+  OllamaConfigUpdatePayload,
+  Scenario,
+  SseEventHandler
+} from "../types/game";
 
-export type Campaign = {
-  id: number;
-  title: string;
-  setting: string;
-  tone: string;
-};
+export const API_BASE = import.meta.env.VITE_API_BASE ?? "/api";
 
-export type Character = {
-  id: number;
-  campaign_id: number;
-  name: string;
-  ancestry: string;
-  character_class: string;
-  backstory: string;
-  inventory_json: string;
-  is_human: boolean;
-  hp?: number;
-  max_hp?: number;
-  level?: number;
-  xp?: number;
-  gold?: number;
-  inventory?: string;
-};
-
-export type Hero = {
-  id: number;
-  name: string;
-  ancestry: string;
-  character_class: string;
-  backstory: string;
-  inventory_json: string;
-  is_human: boolean;
-};
-
-export type Turn = {
-  id: number;
-  campaign_id: number;
-  speaker: string;
-  content: string;
-  created_at: string;
-};
-
-export type WorldState = {
-  id: number;
-  campaign_id: number;
-  current_location: string;
-  active_objective: string;
-  scene_summary: string;
-  choices_json: string;
-};
-
-export type ChoiceUpdate = {
-  choices: string[];
-  location: string;
-  objective: string;
-  summary: string;
-};
-
-export type PendingRoll = {
-  id: number;
-  campaign_id: number;
-  action_text: string;
-  formula: string;
-  ability: string;
-  skill?: string | null;
-  dc: number;
-  reason: string;
-  narration: string;
-  status: string;
-};
-
-export type Health = {
-  status: string;
-  ollama: string;
-  ollama_host: string;
-  chat_model: string;
-  utility_model: string;
-  embed_model: string;
-  models: string[];
-};
-
-export type LoreDocument = {
-  id: number;
-  filename: string;
-  status: string;
-  chunks: number;
-  error?: string | null;
-};
+async function extractApiError(response: Response): Promise<string> {
+  const fallback = `Falha na requisição (HTTP ${response.status}).`;
+  try {
+    const raw = await response.text();
+    if (!raw) return fallback;
+    try {
+      const parsed = JSON.parse(raw) as { detail?: unknown; message?: unknown };
+      if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+        return parsed.detail.trim();
+      }
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        return parsed.message.trim();
+      }
+    } catch {
+      return raw.trim();
+    }
+    return raw.trim();
+  } catch {
+    return fallback;
+  }
+}
 
 export async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`);
-  if (!response.ok) throw new Error(await response.text());
-  return response.json();
+  if (!response.ok) {
+    throw new Error(await extractApiError(response));
+  }
+  return response.json() as Promise<T>;
 }
 
-export async function postJson<T>(path: string, body: unknown): Promise<T> {
+export async function postJson<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     method: "POST",
+    headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined
+  });
+  if (!response.ok) {
+    throw new Error(await extractApiError(response));
+  }
+  return response.json() as Promise<T>;
+}
+
+export async function putJson<T>(path: string, body: unknown): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body)
   });
-  if (!response.ok) throw new Error(await response.text());
-  return response.json();
+  if (!response.ok) {
+    throw new Error(await extractApiError(response));
+  }
+  return response.json() as Promise<T>;
 }
 
-export async function streamTurn(
-  campaignId: number,
-  content: string,
-  onEvent: (event: string, payload: unknown) => void
-): Promise<void> {
-  const response = await fetch(`${API_BASE}/campaigns/${campaignId}/actions/stream`, {
-    method: "POST",
+export async function patchJson<T>(path: string, body: unknown): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content })
+    body: JSON.stringify(body)
   });
-  if (!response.ok || !response.body) throw new Error(await response.text());
+  if (!response.ok) {
+    throw new Error(await extractApiError(response));
+  }
+  return response.json() as Promise<T>;
+}
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const events = buffer.split("\n\n");
-    buffer = events.pop() ?? "";
-    for (const rawEvent of events) {
-      const lines: string[] = [];
-      let eventName = "message";
-      for (const line of rawEvent.split("\n")) {
-        if (line.startsWith("event: ")) eventName = line.slice(7);
-        if (line.startsWith("data: ")) lines.push(line.slice(6));
-      }
-      if (lines.length) {
-        const data = lines.join("\n");
-        try {
-          onEvent(eventName, JSON.parse(data));
-        } catch {
-          onEvent(eventName, data);
-        }
-      }
+export async function deleteJson<T>(path: string): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    method: "DELETE"
+  });
+  if (!response.ok) {
+    throw new Error(await extractApiError(response));
+  }
+  return response.json() as Promise<T>;
+}
+
+function dispatchSseBlock(rawBlock: string, onEvent: SseEventHandler): void {
+  const lines: string[] = [];
+  let eventName = "message";
+
+  for (const line of rawBlock.split(/\r?\n/)) {
+    if (line.startsWith("event:")) {
+      eventName = line.slice(6).trim();
+    } else if (line.startsWith("data:")) {
+      lines.push(line.slice(5).replace(/^ /, ""));
     }
+  }
+
+  if (!lines.length) return;
+
+  const data = lines.join("\n");
+  try {
+    onEvent(eventName, JSON.parse(data));
+  } catch {
+    onEvent(eventName, data);
   }
 }
 
-export async function resolveRoll(
-  campaignId: number,
-  pendingRollId: number,
-  onEvent: (event: string, payload: unknown) => void
+export async function streamSse(
+  path: string,
+  body: unknown | undefined,
+  onEvent: SseEventHandler,
+  signal?: AbortSignal
 ): Promise<void> {
-  const response = await fetch(
-    `${API_BASE}/campaigns/${campaignId}/rolls/${pendingRollId}/resolve/stream`,
-    { method: "POST" }
-  );
-  if (!response.ok || !response.body) throw new Error(await response.text());
+  const response = await fetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal
+  });
+
+  if (!response.ok || !response.body) {
+    throw new Error(await extractApiError(response));
+  }
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
-    const events = buffer.split("\n\n");
-    buffer = events.pop() ?? "";
-    for (const rawEvent of events) {
-      const lines: string[] = [];
-      let eventName = "message";
-      for (const line of rawEvent.split("\n")) {
-        if (line.startsWith("event: ")) eventName = line.slice(7);
-        if (line.startsWith("data: ")) lines.push(line.slice(6));
+
+    const blocks = buffer.split(/\r?\n\r?\n/);
+    buffer = blocks.pop() ?? "";
+
+    for (const block of blocks) {
+      if (block.trim()) {
+        dispatchSseBlock(block, onEvent);
       }
-      if (lines.length) {
-        const data = lines.join("\n");
-        try {
-          onEvent(eventName, JSON.parse(data));
-        } catch {
-          onEvent(eventName, data);
-        }
+    }
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const block of buffer.split(/\r?\n\r?\n/)) {
+      if (block.trim()) {
+        dispatchSseBlock(block, onEvent);
       }
     }
   }
 }
 
-export type GameSession = {
-  id?: number;
-  campaign_id: number;
-  name: string;
-  current_location: string;
-  active_objective: string;
-  scene_summary: string;
-  choices_json: string;
-};
+// --- Sistema / Ollama ---
+export function fetchHealth(): Promise<HealthResponse> {
+  return getJson<HealthResponse>("/health");
+}
 
-export type CharacterStatus = {
-  id: number;
-  game_session_id: number;
-  character_id: number;
-  name: string;
-  ancestry: string;
-  character_class: string;
-  backstory: string;
-  inventory: string;
-  is_human: boolean;
-  hp: number;
-  max_hp: number;
-  level: number;
-  xp: number;
-  gold: number;
-};
+export function fetchModels(): Promise<ModelsResponse> {
+  return getJson<ModelsResponse>("/models");
+}
 
-export async function useSessionItem(
-  sessionId: number,
+export function updateOllamaConfig(payload: OllamaConfigUpdatePayload): Promise<OllamaConfig> {
+  return putJson<OllamaConfig>("/models/config", payload);
+}
+
+export function pullOllamaModel(
+  model: string,
+  onEvent: SseEventHandler,
+  signal?: AbortSignal
+): Promise<void> {
+  return streamSse("/models/pull/stream", { model }, onEvent, signal);
+}
+
+// --- Cenários ---
+export function fetchScenarios(): Promise<Scenario[]> {
+  return getJson<Scenario[]>("/scenarios");
+}
+
+// --- Aventuras ---
+export function fetchAdventures(): Promise<AdventureSummary[]> {
+  return getJson<AdventureSummary[]>("/adventures");
+}
+
+export function createAdventure(payload: AdventureCreatePayload): Promise<AdventureDetail> {
+  return postJson<AdventureDetail>("/adventures", payload);
+}
+
+export function fetchAdventureDetail(adventureId: number): Promise<AdventureDetail> {
+  return getJson<AdventureDetail>(`/adventures/${adventureId}`);
+}
+
+export function renameAdventure(adventureId: number, title: string): Promise<AdventureSummary> {
+  return patchJson<AdventureSummary>(`/adventures/${adventureId}`, { title });
+}
+
+export function deleteAdventure(adventureId: number): Promise<{ status: string; id: number }> {
+  return deleteJson<{ status: string; id: number }>(`/adventures/${adventureId}`);
+}
+
+export function createCheckpoint(adventureId: number, title?: string): Promise<AdventureDetail> {
+  return postJson<AdventureDetail>(`/adventures/${adventureId}/checkpoint`, title ? { title } : {});
+}
+
+// --- Gameplay SSE e Itens ---
+export function streamAdventureAction(
+  adventureId: number,
+  content: string,
+  onEvent: SseEventHandler,
+  signal?: AbortSignal
+): Promise<void> {
+  return streamSse(`/adventures/${adventureId}/actions/stream`, { content }, onEvent, signal);
+}
+
+export function resolveAdventureRoll(
+  adventureId: number,
+  pendingRollId: number,
+  onEvent: SseEventHandler,
+  signal?: AbortSignal
+): Promise<void> {
+  return streamSse(
+    `/adventures/${adventureId}/rolls/${pendingRollId}/resolve/stream`,
+    undefined,
+    onEvent,
+    signal
+  );
+}
+
+export function useAdventureItem(
+  adventureId: number,
   characterId: number,
   itemId: string
-): Promise<{
-  status: string;
-  used_item: { id: string; name: string; type: string; effect: string };
-  healing_applied: number;
-  character: CharacterStatus;
-}> {
-  return postJson(`/sessions/${sessionId}/items/use`, {
+): Promise<ItemUseResponse> {
+  return postJson<ItemUseResponse>(`/adventures/${adventureId}/items/use`, {
     character_id: characterId,
     item_id: itemId
   });
 }
 
-export async function streamSessionTurn(
-  sessionId: number,
-  content: string,
-  onEvent: (event: string, payload: any) => void
-): Promise<void> {
-  const response = await fetch(`${API_BASE}/sessions/${sessionId}/actions/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content })
-  });
-  if (!response.ok || !response.body) throw new Error(await response.text());
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const events = buffer.split("\n\n");
-    buffer = events.pop() ?? "";
-    for (const rawEvent of events) {
-      const lines: string[] = [];
-      let eventName = "message";
-      for (const line of rawEvent.split("\n")) {
-        if (line.startsWith("event: ")) eventName = line.slice(7);
-        if (line.startsWith("data: ")) lines.push(line.slice(6));
-      }
-      if (lines.length) {
-        const data = lines.join("\n");
-        try {
-          onEvent(eventName, JSON.parse(data));
-        } catch {
-          onEvent(eventName, data);
-        }
-      }
-    }
-  }
+// --- Heróis ---
+export function fetchHeroes(): Promise<Hero[]> {
+  return getJson<Hero[]>("/heroes");
 }
 
-export async function resolveSessionRoll(
-  sessionId: number,
-  pendingRollId: number,
-  onEvent: (event: string, payload: any) => void
-): Promise<void> {
-  const response = await fetch(
-    `${API_BASE}/sessions/${sessionId}/rolls/${pendingRollId}/resolve/stream`,
-    { method: "POST" }
-  );
-  if (!response.ok || !response.body) throw new Error(await response.text());
+export function createHero(payload: HeroCreatePayload): Promise<Hero> {
+  return postJson<Hero>("/heroes", payload);
+}
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const events = buffer.split("\n\n");
-    buffer = events.pop() ?? "";
-    for (const rawEvent of events) {
-      const lines: string[] = [];
-      let eventName = "message";
-      for (const line of rawEvent.split("\n")) {
-        if (line.startsWith("event: ")) eventName = line.slice(7);
-        if (line.startsWith("data: ")) lines.push(line.slice(6));
-      }
-      if (lines.length) {
-        const data = lines.join("\n");
-        try {
-          onEvent(eventName, JSON.parse(data));
-        } catch {
-          onEvent(eventName, data);
-        }
-      }
-    }
+export function updateHero(heroId: number, payload: HeroUpdatePayload): Promise<Hero> {
+  return patchJson<Hero>(`/heroes/${heroId}`, payload);
+}
+
+export function deleteHero(heroId: number): Promise<{ status: string; id: number }> {
+  return deleteJson<{ status: string; id: number }>(`/heroes/${heroId}`);
+}
+
+// --- Lore Customizado ---
+export function fetchLore(): Promise<LoreDocument[]> {
+  return getJson<LoreDocument[]>("/lore");
+}
+
+export async function uploadLoreFile(file: File): Promise<LoreDocument> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const response = await fetch(`${API_BASE}/lore/upload`, {
+    method: "POST",
+    body: formData
+  });
+  if (!response.ok) {
+    throw new Error(await extractApiError(response));
   }
+  return response.json() as Promise<LoreDocument>;
+}
+
+export function refreshLoreIndex(): Promise<{
+  status: string;
+  queued: number[];
+  documents: LoreDocument[];
+}> {
+  return postJson("/lore/refresh-index");
+}
+
+export function deleteLoreDocument(documentId: number): Promise<{ status: string; id: number }> {
+  return deleteJson<{ status: string; id: number }>(`/lore/${documentId}`);
 }
